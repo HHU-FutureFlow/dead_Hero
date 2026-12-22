@@ -1,0 +1,52 @@
+# ---- 构建产物 ----
+cmake-build-*/
+build/
+out/
+*.o
+*.so
+*.elf
+*.bin
+*.hex
+*.map
+*.lst
+*.axf
+*.d
+*.srec
+*.ihex
+# 注: *.a 不忽略 (Middlewares 的 CMSIS DSP 库是编译必需的)
+
+# ---- 本地工具链 / 虚拟环境 ----
+.tools/
+**/pyocd-venv/
+__pycache__/
+*.pyc
+
+# ---- IDE / 编辑器 ----
+.idea/
+*.iml
+.vscode/
+.settings/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ---- 文档里的大动图 ----
+*.gif
+
+# ---- 日志 / 杂项 ----
+*.log
+*.tmp
+*.bak
+*.bak_*
+
+# ---- 生成/缓存 ----
+CMakeCache.txt
+CMakeFiles/
+Makefile
+ninja*
+
+# ---- 固件烧录临时 ----
+*.jlink
+*.openocd
