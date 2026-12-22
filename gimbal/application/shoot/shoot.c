@@ -649,20 +649,26 @@ void ShootTask()
     /* [新增] ?RTT 发给 VOFA+ (200Hz):摩擦轮目?转速差/左右实际,
      * 以及拨盘的转?电流/当前射频档位,?7 通道.
      * 注意:friction_* 这些变量在本任务前面已经刷新?这里是最新? */
-    /* [临时] SwD(CH10) 下档 -> 两个 2006 一起反转(同速); 其它档 -> 原逻辑(SwA 下档正转) */
+    /* [临时] SwD(CH10) 下档 -> 反转; SwA(CH7) 下档 -> 正转; 否则停 */
+    float base_ref = 0.0f;
     if (switch_is_down(rc_switch_spin))
-    {
-        DJIMotorEnable(m2006_l);
-        DJIMotorEnable(m2006_r);
-        DJIMotorSetRef(m2006_l, -10000);
-        DJIMotorSetRef(m2006_r, -10000);
-    }
+        base_ref = -10000.0f;
     else if (switch_is_down(rc_switch_7))
+        base_ref = 20000.0f;
+
+    if (base_ref != 0.0f)
     {
+        /* 差速前馈: 实测转速差(左-右) -> 快的一边减、慢的一边加, 让两边转速靠拢 */
+        float trim = 0.2f * m2006_speed_diff;
+        if (trim > 3000.0f)
+            trim = 3000.0f;
+        else if (trim < -3000.0f)
+            trim = -3000.0f;
+
         DJIMotorEnable(m2006_l);
         DJIMotorEnable(m2006_r);
-        DJIMotorSetRef(m2006_l, 20000);
-        DJIMotorSetRef(m2006_r, 20000);
+        DJIMotorSetRef(m2006_l, base_ref - trim);
+        DJIMotorSetRef(m2006_r, base_ref + trim);
     }
     else
     {
