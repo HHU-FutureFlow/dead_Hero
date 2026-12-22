@@ -37,13 +37,19 @@ volatile float friction_r_current = 0.0f;        // 右摩擦轮实际电流
 volatile float friction_l_temp = 0.0f;           // 左摩擦轮温度(判断是否堵转发热)
 volatile float friction_r_temp = 0.0f;           // 右摩擦轮温度
 volatile float friction_target_speed_abs = 0.0f; // 当前目标转速参?
+/* 左轮偏置 (转子 °/s): 过弹时左轮稳定比右轮多掉, 给左轮目标加一点补回来。
+ * 2500 时过弹段 D 还差 −1123, 按能量式(≈3350)/线性外推(≈3900) 折中取 3500。
+ * 0 = 关; 调大了空转会左快右慢(看 friction_speed_diff 应为正)。 */
+#define FRICTION_LEFT_BIAS 3500.0f
 /* 两个 2006 的转速 (VarScope 直读, 电机转子 °/s, 带符号: 反转时为负) */
 volatile float m2006_l_speed_aps = 0.0f;
 volatile float m2006_r_speed_aps = 0.0f;
 volatile float m2006_speed_diff = 0.0f;      /* 转速差 = 左 - 右, °/s (带符号) */
 /* ---- [新增] 单发延迟测量结果(1kHz 在 ShootLatencyDetect 里更新,见文件末尾) ---- */
 volatile float   dbg_lat_ms   = -1.0f;           // 指令 -> 第一次过弹 的延迟(ms)
-volatile float   dbg_lat_drop = 0.0f;            // 该次撞击的掉速幅度(转子度/秒)
+volatile float   dbg_lat_drop = 0.0f;            // 该次撞击的掉速幅度(转子度/秒) = max(左,右)
+volatile float   dbg_lat_drop_l = 0.0f;          // 该次撞击的掉速幅度: 左轮(转子度/秒)
+volatile float   dbg_lat_drop_r = 0.0f;          // 该次撞击的掉速幅度: 右轮(转子度/秒)
 volatile uint8_t dbg_lat_n    = 0;               // 本次单发检测到几次【独立】过弹(已加不应期去抖)
 volatile float   dbg_lat_last = -1.0f;           // 最后一次过弹的时刻(ms) —— 用来判断"多弹"还是"一颗球抖多次"
 
@@ -204,7 +210,9 @@ static float   lat_win_r[LAT_BASE_N] = {0.0f};  // [改] 右轮同上
 static uint8_t lat_win_i     = 0;
 static uint8_t lat_pend_cnt  = 0;       // [新增] 连续满足阈值的拍数
 static float   lat_pend_t0   = 0.0f;    // [新增] 本段候选的起点(相对指令, ms)
-static float   lat_evt_max   = 0.0f;    // [新增] 本段事件内的最大跌幅
+static float   lat_evt_max   = 0.0f;    // 本段事件内的最大跌幅 (max(左,右))
+static float   lat_evt_max_l = 0.0f;    // 本段事件内左轮的最大跌幅
+static float   lat_evt_max_r = 0.0f;    // 本段事件内右轮的最大跌幅
 static uint8_t lat_run_ok    = 0;       // [新增] 本段是否已确认通过
 
 /* 打弹后仰幅度测量(1kHz,与延迟测量共用同一个观察窗口和 lat_t0) */
@@ -232,6 +240,8 @@ void ShootLatencyKick(void)
     lat_t0       = DWT_GetTimeline_ms();
     dbg_lat_ms   = -1.0f;
     dbg_lat_drop = 0.0f;
+    dbg_lat_drop_l = 0.0f;
+    dbg_lat_drop_r = 0.0f;
     dbg_lat_n    = 0;
     dbg_lat_last = -1.0f;
     last_hit_ms  = -1.0e9f;   /* 清掉不应期,保证本发第一次过弹一定能被记到 */
@@ -255,6 +265,8 @@ void ShootLatencyKick(void)
     lat_pend_cnt = 0;
     lat_pend_t0  = 0.0f;
     lat_evt_max  = 0.0f;
+    lat_evt_max_l = 0.0f;
+    lat_evt_max_r = 0.0f;
     lat_run_ok   = 0;
 }
 
@@ -318,11 +330,18 @@ void ShootLatencyDetect(void)
         if (lat_pend_cnt == 0)
         {
             lat_pend_t0 = t_ms;
+            lat_evt_max_l = dl;
+            lat_evt_max_r = dr;
             lat_evt_max  = (dl > dr) ? dl : dr;
             lat_run_ok   = 0;
         }
-        else if (dl > lat_evt_max) lat_evt_max = dl;
-        if (dr > lat_evt_max) lat_evt_max = dr;
+        else
+        {
+            if (dl > lat_evt_max_l) lat_evt_max_l = dl;
+            if (dr > lat_evt_max_r) lat_evt_max_r = dr;
+            if (dl > lat_evt_max) lat_evt_max = dl;
+            if (dr > lat_evt_max) lat_evt_max = dr;
+        }
 
         if (lat_pend_cnt < 255) lat_pend_cnt++;   /* [修复] 饱和不再回绕到 0 重触发 */
 
@@ -343,7 +362,11 @@ void ShootLatencyDetect(void)
 
         /* 第一发事件期间持续把 ch7 刷成峰值跌幅(确认那一刻才刚过 1000 阈值) */
         if (lat_run_ok && dbg_lat_n == 1)
+        {
             dbg_lat_drop = lat_evt_max;
+            dbg_lat_drop_l = lat_evt_max_l;
+            dbg_lat_drop_r = lat_evt_max_r;
+        }
     }
     else
     {
@@ -385,20 +408,20 @@ void ShootInit()
         },
         .controller_param_init_config = {
             .speed_PID = {
-                .Kp = 8, // 20
-                .Ki = 0.5, // 1
+                .Kp = 16, // 8 -> 16 (调硬: 过弹掉速更浅/恢复更快)
+                .Ki = 1.0, // 0.5 -> 1.0
                 .Kd = 0,
                 .Improve = PID_Integral_Limit,
                 .IntegralLimit = 10000,
-                .MaxOut = 15000,
+                .MaxOut = 16384, // 15000 -> 16384 (C620 电流命令满量程)
             },
             .current_PID = {
-                .Kp = 0.7, // 0.7
-                .Ki = 0.1, // 0.1
+                .Kp = 1.5, // 0.7 -> 1.5 (调硬: 过弹瞬间实际电流只到 ~7000, 有空间)
+                .Ki = 0.2, // 0.1 -> 0.2
                 .Kd = 0,
                 .Improve = PID_Integral_Limit,
                 .IntegralLimit = 10000,
-                .MaxOut = 15000,
+                .MaxOut = 16384, // 15000 -> 16384
             },
         },
         .controller_setting_init_config = {
@@ -580,7 +603,7 @@ void ShootTask()
         }
 
         // ---- ?直接下发目标转?前馈已移?速度环为?PI) ----
-        DJIMotorSetRef(friction_l, friction_target_speed_abs);
+        DJIMotorSetRef(friction_l, friction_target_speed_abs + FRICTION_LEFT_BIAS); // 左轮偏置: 补过弹时左轮多掉的那截
         DJIMotorSetRef(friction_r, friction_target_speed_abs);
     }
     else // 关闭摩擦轮
@@ -646,36 +669,45 @@ void ShootTask()
     PubPushMessage(shoot_pub, (void *)&shoot_feedback_data);
     friction_l_speed = friction_l->measure.speed_aps;
 
-    /* [新增] ?RTT 发给 VOFA+ (200Hz):摩擦轮目?转速差/左右实际,
-     * 以及拨盘的转?电流/当前射频档位,?7 通道.
-     * 注意:friction_* 这些变量在本任务前面已经刷新?这里是最新? */
-    /* [临时] SwD(CH10) 下档 -> 反转; SwA(CH7) 下档 -> 正转; 否则停 */
-    float base_ref = 0.0f;
-    if (switch_is_down(rc_switch_spin))
-        base_ref = -10000.0f;
-    else if (switch_is_down(rc_switch_7))
-        base_ref = 20000.0f;
 
-    if (base_ref != 0.0f)
+    /* [临时] SwB(CH8) 下档 -> 只让左 2006 正转(10000), 右轮停 */
+    if (switch_is_down(rc_switch_right))
     {
-        /* 差速前馈: 实测转速差(左-右) -> 快的一边减、慢的一边加, 让两边转速靠拢 */
-        float trim = 0.2f * m2006_speed_diff;
-        if (trim > 3000.0f)
-            trim = 3000.0f;
-        else if (trim < -3000.0f)
-            trim = -3000.0f;
-
         DJIMotorEnable(m2006_l);
-        DJIMotorEnable(m2006_r);
-        DJIMotorSetRef(m2006_l, base_ref - trim);
-        DJIMotorSetRef(m2006_r, base_ref + trim);
+        DJIMotorSetRef(m2006_l, 10000.0f);
+        DJIMotorSetRef(m2006_r, 0.0f);
+        DJIMotorStop(m2006_r);
     }
     else
     {
-        DJIMotorSetRef(m2006_l, 0);
-        DJIMotorSetRef(m2006_r, 0);
-        DJIMotorStop(m2006_l);
-        DJIMotorStop(m2006_r);
+        /* [临时] SwD(CH10) 下档 -> 反转; SwA(CH7) 下档 -> 正转; 否则停 */
+        float base_ref = 0.0f;
+        if (switch_is_down(rc_switch_spin))
+            base_ref = -20000.0f;
+        else if (switch_is_down(rc_switch_7))
+            base_ref = 20000.0f;
+
+        if (base_ref != 0.0f)
+        {
+            /* 差速前馈: 实测转速差(左-右) -> 快的一边减、慢的一边加, 让两边转速靠拢 */
+            float trim = 0.2f * m2006_speed_diff;
+            if (trim > 3000.0f)
+                trim = 3000.0f;
+            else if (trim < -3000.0f)
+                trim = -3000.0f;
+
+            DJIMotorEnable(m2006_l);
+            DJIMotorEnable(m2006_r);
+            DJIMotorSetRef(m2006_l, base_ref - trim);
+            DJIMotorSetRef(m2006_r, base_ref + trim);
+        }
+        else
+        {
+            DJIMotorSetRef(m2006_l, 0);
+            DJIMotorSetRef(m2006_r, 0);
+            DJIMotorStop(m2006_l);
+            DJIMotorStop(m2006_r);
+        }
     }
 
     RttSend();

@@ -26,6 +26,7 @@
 #define DIAL_REZERO_ZERO_MS     200.0f
 #define DIAL_REZERO_ENABLE_MS   150.0f
 #define DIAL_REZERO_VERIFY_RAD  1.0f
+#define DIAL_FAULT_RETRY_MS     500.0f  /* 拨盘故障后自动重试的间隔 */
 
 #define ONE_BULLET_DIAL_DEG (360.0f / (float)NUM_PER_CIRCLE)
 #define ONE_BULLET_RAW_RAD  (ONE_BULLET_DIAL_DEG * DEGREE_2_RAD / DIAL_RATIO * DIAL_DIR)
@@ -74,11 +75,17 @@ volatile uint8_t dbg_dial_fault_flag;   /* dial_fault */
 volatile uint8_t dbg_chassis_rc_online; /* 底盘板自带的遥控是否在线(为1会走 ShootRemoteSet 覆盖 0x314) */
 volatile float   dbg_dial_position;     /* 4340 回读位置 rad */
 volatile uint8_t dbg_dial_dm_state;     /* 4340 反馈状态字节(错误码, 0=正常) */
+volatile uint8_t  dbg_dial_fault_reason; /* 最近一次 dial_fault 的原因: 0=无 1=反馈超时 2=回零验证失败 3=电机报故障 */
+volatile float    dbg_dial_fault_pos;    /* 进入 dial_fault 时的拨盘位置 rad */
+volatile uint16_t dbg_dial_fault_cnt;    /* 累计进入 dial_fault 的次数 */
+volatile uint8_t  dbg_dial_zero_state;   /* 自动置零状态机当前状态 */
+volatile uint16_t dbg_dial_zero_cnt;     /* 自动置零次数 */
 #define DIAL_TORQUE_PER_AMP 3.6f
 
 /* 拨盘状态 */
 static uint8_t dial_synced;
 static uint8_t dial_fault;
+static float fault_t_ms;        /* 最近一次进入 dial_fault 的时刻 */
 static uint8_t last_load_mode = 0xFFu;
 static uint32_t fb_cnt_mark;
 static float enable_time_ms = -1000.0f;
@@ -193,6 +200,16 @@ static void DialDisable(void)
     last_load_mode = 0xFFu;
 }
 
+/* 进入拨盘故障态: 记录原因/位置/次数; 之后 ProcessDial 会按 DIAL_FAULT_RETRY_MS 自动清错重试 */
+static void DialFaultSet(float now_ms, uint8_t reason)
+{
+    dial_fault = 1;
+    fault_t_ms = now_ms;
+    dbg_dial_fault_reason = reason;
+    dbg_dial_fault_pos = dial->measure.position;
+    dbg_dial_fault_cnt++;
+}
+
 /* 以当前目标为基准走 steps 发; 接近量程边界时先自动置零 */
 static void DialStartMove(uint8_t steps, float now_ms)
 {
@@ -201,6 +218,7 @@ static void DialStartMove(uint8_t steps, float now_ms)
     if (next > (DM_P_MAX - DIAL_REZERO_MARGIN_RAD) ||
         next < (DM_P_MIN + DIAL_REZERO_MARGIN_RAD))
     {
+        dbg_dial_zero_cnt++;
         pending_steps = steps;
         zero_state = DIAL_ZERO_STOP;
         traj_active = 0;
@@ -257,7 +275,7 @@ static void DialZeroUpdate(float now_ms)
             else
             {
                 DMMotorStop(dial);
-                dial_fault = 1;
+                DialFaultSet(now_ms, 2);
                 zero_state = DIAL_ZERO_IDLE;
                 pending_steps = 0;
                 traj_active = 0;
@@ -291,6 +309,24 @@ static void ProcessDial(float now_ms)
     if (dial_fault)
     {
         DMMotorStop(dial);
+        target_vel_raw = 0.0f;
+        /* 故障不锁死: 等一会儿清电机锁存故障、回到初始状态, 下次动作时重新使能 */
+        if (now_ms - fault_t_ms >= DIAL_FAULT_RETRY_MS)
+        {
+            DMMotorClearError(dial);
+            dial_fault = 0;
+            DialDisable();
+        }
+        return;
+    }
+
+    /* 自动置零状态机优先: 回零过程自己会 停电机(0xFD)/写零点(0xFE)/使能(0xFC),
+     * 必须放在下面"未使能就 DialEnable"之前, 否则刚停就被重新使能+重同步(把 zero_state 清回 IDLE),
+     * 又会重新触发 DialStartMove -> 再次撞量程 -> 死循环 */
+    if (zero_state != DIAL_ZERO_IDLE)
+    {
+        DialZeroUpdate(now_ms);
+        DMMotorSetMIT(dial, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
         target_vel_raw = 0.0f;
         return;
     }
@@ -328,18 +364,20 @@ static void ProcessDial(float now_ms)
         }
     }
 
-    if (now_ms - dial->last_fb_ms > DIAL_FB_TIMEOUT_MS)
+    /* 驱动器报故障(state>1: 过压/欠压/过流/过温/过载/超速等): 走故障自动重试 */
+    if (dial->measure.state > 1U)
     {
-        dial_fault = 1;
+        DialFaultSet(now_ms, 3);
         DialDisable();
         target_vel_raw = 0.0f;
         return;
     }
 
-    if (zero_state != DIAL_ZERO_IDLE)
+    /* 反馈超时 (回零流程在上面已提前返回, 不会误判) */
+    if (now_ms - dial->last_fb_ms > DIAL_FB_TIMEOUT_MS)
     {
-        DialZeroUpdate(now_ms);
-        DMMotorSetMIT(dial, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+        DialFaultSet(now_ms, 1);
+        DialDisable();
         target_vel_raw = 0.0f;
         return;
     }
@@ -562,6 +600,7 @@ void ShootTask()
     dbg_dial_load_mode = (uint8_t)shoot_cmd_recv.load_mode;
     dbg_dial_synced_flag = dial_synced;
     dbg_dial_fault_flag = dial_fault;
+    dbg_dial_zero_state = (uint8_t)zero_state;
     if (dial != NULL)
     {
         dbg_dial_position = dial->measure.position;
