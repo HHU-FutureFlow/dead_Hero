@@ -47,7 +47,7 @@
 
 #define FRICTION_SPEED_REF_15 5000.0f
 #define FRICTION_SPEED_REF_18 20000.0f
-#define FRICTION_SPEED_REF_30 44000.0f
+#define FRICTION_SPEED_REF_30 48000.0f /* 44000 -> 48000: 摩擦轮统一提速试试 (左轮再加 FRICTION_LEFT_BIAS=2000 -> 50000) */
 
 
 
@@ -150,6 +150,7 @@ typedef struct
     float offset_angle; // 底盘和归中位置的夹角
     chassis_mode_e chassis_mode;
     int chassis_speed_buff;
+    float chassis_rotate_wz; // 小陀螺转速(deg/s), 仅 CHASSIS_ROTATE 模式用; 符号=方向 (两板结构体须一致)
     // UI部分
     //  ...
 

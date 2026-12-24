@@ -15,8 +15,10 @@
 #define DIAL_DIR                1.0f    /* 击发方向: 1 或 -1 */
 #define DIAL_KP                 15.0f   /* MIT 位置刚度, N·m/rad */
 #define DIAL_KD                 0.98f   /* MIT 阻尼, N·m/(rad/s) */
-#define DIAL_TRAJ_VMAX_DPS      480.0f  /* 拨盘侧最大速度, °/s */
-#define DIAL_TRAJ_ACC_DPS2      4000.0f /* 拨盘侧加速度, °/s^2 */
+/* [改] 让过弹(dial 约 53~60° 处)落在匀速段: 原 480/4000 时 60° 轨迹 T=245ms, 过弹落在减速段
+ * (拨盘速度 188->12°/s 不等 -> 入射速度不稳)。改 200/20000: T≈0.31s, 匀速 1°~59° 恒 200°/s。 */
+#define DIAL_TRAJ_VMAX_DPS      200.0f  /* 拨盘侧最大速度, °/s */
+#define DIAL_TRAJ_ACC_DPS2      20000.0f /* 拨盘侧加速度, °/s^2 */
 #define DIAL_REVERSE_DPS        180.0f  /* 反转速度, 拨盘侧 °/s */
 //#define SHOOT_REMOTE_TRIGGER    (-500)  /* CH5 拨轮 < -500 触发单发 */
 //#define SHOOT_SINGLE_HOLD_MS    700.0f  /* 单发指令保持时间 */

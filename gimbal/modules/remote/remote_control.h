@@ -95,7 +95,8 @@ typedef struct
         int16_t rocker_l1; // 左竖直
         int16_t rocker_r_; // 右水平
         int16_t rocker_r1; // 右竖直
-        int16_t dial;      // 侧边拨轮
+        int16_t dial;      // 侧边拨轮 (CH5 / VrA)
+        int16_t vr6;       // CH6 旋钮 (VR6) — 小陀螺触发
 
         uint8_t switch_left;  // 左侧开关
         uint8_t switch_right; // 右侧开关
@@ -133,7 +134,7 @@ RC_ctrl_t *RemoteControlInit(UART_HandleTypeDef *rc_usart_handle);
 uint8_t RemoteControlIsOnline();
 
 // Plain global monitor variables; valid after RemoteControlInit().
-extern volatile int16_t rc_right_x, rc_right_y, rc_left_x, rc_left_y, rc_dial;
+extern volatile int16_t rc_right_x, rc_right_y, rc_left_x, rc_left_y, rc_dial, rc_vr6;
 extern volatile unsigned int rc_switch_left, rc_switch_right, rc_switch_spin, rc_switch_7, rc_online;
 
 #endif

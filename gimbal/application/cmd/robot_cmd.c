@@ -71,6 +71,7 @@ volatile float dbg_rc_rocker_l1 = 0.0f; // 左竖直
 volatile float dbg_rc_rocker_r_ = 0.0f; // 右水平
 volatile float dbg_rc_rocker_r1 = 0.0f; // 右竖直
 volatile float dbg_rc_dial      = 0.0f; // 拨轮
+volatile float dbg_rc_vr6       = 0.0f; // CH6 旋钮 (VR6, 小陀螺)
 
 // 私有宏,自动将编码器转换成角度值
 #define YAW_ALIGN_ANGLE (23.0f) /* 云台正对车头时的编码器单圈角(度): 实测 yaw_single_round_deg=23 (2026-12-21) */
@@ -582,6 +583,28 @@ static void VisionAimSet(void)
  * @todo   后续修改为遥控器离线则电机停止(关闭遥控器急停),通过给遥控器模块添加daemon实现
  *
  */
+/* 小陀螺: VR6 (CH6) 旋钮 → CHASSIS_ROTATE。 13 52.2 53.87
+ * 使能(SwB 上)时生效: 只认负向 vr6 < -200 → 小陀螺, 幅值→转速 (满偏 -660 → -200°/s)。
+ * 在三个模式函数之后、EmergencyHandler 之前调用: SwB 下 / 急停时 EmergencyHandler 会再覆盖成 ZERO_FORCE。 */
+#define VR6_SPIN_THRESHOLD 200.0f
+#define ROTATE_WZ_MAX      200.0f   /* 400 -> 200: 小陀螺转速降一半 */
+static void SpinFromVr6(void)
+{
+    dbg_rc_vr6 = (float)rc_data[TEMP].rc.vr6;
+    if (switch_is_down(rc_data[TEMP].rc.switch_right))
+        return; /* 失能档: 不碰 chassis_mode, 交给 EmergencyHandler 置 ZERO_FORCE */
+    if (rc_data[TEMP].rc.vr6 < -VR6_SPIN_THRESHOLD) // 只负向触发 (正向不触发)
+    {
+        chassis_cmd_send.chassis_mode = CHASSIS_ROTATE;
+        chassis_cmd_send.chassis_rotate_wz = (float)rc_data[TEMP].rc.vr6 / 660.0f * ROTATE_WZ_MAX;
+    }
+    else
+    {
+        chassis_cmd_send.chassis_mode = CHASSIS_NO_FOLLOW;
+        chassis_cmd_send.chassis_rotate_wz = 0.0f;
+    }
+}
+
 static void EmergencyHandler()
 {
     if (!RemoteControlIsOnline() || rc_data[TEMP].rc.dial > 300)
@@ -668,6 +691,8 @@ void RobotCMDTask()
 #endif
 
     gimbal_cmd_send.pitch = LimitPitchTarget(gimbal_cmd_send.pitch);
+
+    SpinFromVr6();      // VR6 (CH6) → 小陀螺 (须在模式函数之后、EmergencyHandler 之前)
 
     EmergencyHandler(); // 处理模块离线和遥控器急停等紧急情况
 

@@ -38,9 +38,9 @@ volatile float friction_l_temp = 0.0f;           // 左摩擦轮温度(判断是
 volatile float friction_r_temp = 0.0f;           // 右摩擦轮温度
 volatile float friction_target_speed_abs = 0.0f; // 当前目标转速参?
 /* 左轮偏置 (转子 °/s): 过弹时左轮稳定比右轮多掉, 给左轮目标加一点补回来。
- * 2500 时过弹段 D 还差 −1123, 按能量式(≈3350)/线性外推(≈3900) 折中取 3500。
- * 0 = 关; 调大了空转会左快右慢(看 friction_speed_diff 应为正)。 */
-#define FRICTION_LEFT_BIAS 3500.0f
+ * 3500 时过弹段 D 已基本调平(avgD≈−32); 按摩擦轮设计指南「自旋影响小 / 轮速差有代价」
+ * 先降到 2000, 现在 0 试一组: 排除"左快右慢->自旋->偏右"。0 = 关, 两轮同目标。 */
+#define FRICTION_LEFT_BIAS 0.0f /* 2000 -> 0 */
 /* 两个 2006 的转速 (VarScope 直读, 电机转子 °/s, 带符号: 反转时为负) */
 volatile float m2006_l_speed_aps = 0.0f;
 volatile float m2006_r_speed_aps = 0.0f;
@@ -52,6 +52,23 @@ volatile float   dbg_lat_drop_l = 0.0f;          // 该次撞击的掉速幅度:
 volatile float   dbg_lat_drop_r = 0.0f;          // 该次撞击的掉速幅度: 右轮(转子度/秒)
 volatile uint8_t dbg_lat_n    = 0;               // 本次单发检测到几次【独立】过弹(已加不应期去抖)
 volatile float   dbg_lat_last = -1.0f;           // 最后一次过弹的时刻(ms) —— 用来判断"多弹"还是"一颗球抖多次"
+/* ---- [诊断] 延迟判据"卡在哪一条"的观测量 (1kHz, 只在 Kick 后的 1.5s 窗口内更新) ----
+ *   dbg_lat_armed  : 1=正在观察窗口内 (打一发后若一直 0 -> 没走到 ShootLatencyKick)
+ *   dbg_lat_sl_min : 窗口内左轮最小 |speed_aps| (判据要求 > LAT_MIN_SPEED=30000)
+ *   dbg_lat_sr_min : 窗口内右轮最小 |speed_aps|
+ *   dbg_lat_dl_max : 窗口内左轮最大落差 dl = bl - sl (判据要求 > LAT_DROP_TH=1000)
+ *   dbg_lat_dr_max : 窗口内右轮最大落差 dr = br - sr
+ * 判读: armed 从未=1 -> 没 Kick; min < 30000 -> 卡 MIN_SPEED; max < 1000 -> 卡 DROP_TH */
+volatile uint8_t dbg_lat_armed  = 0;
+volatile float   dbg_lat_sl_min = 0.0f;
+volatile float   dbg_lat_sr_min = 0.0f;
+volatile float   dbg_lat_dl_max = 0.0f;
+volatile float   dbg_lat_dr_max = 0.0f;
+/* ---- 拨盘(loader)遥测: 云台板从 0x313 收到(底盘 DM4340), 跟 dbg_lat_ms 对齐看"过弹时拨盘速度" ---- */
+volatile float   dbg_loader_angle   = 0.0f;      // 拨盘累计角度(转子度)
+volatile float   dbg_loader_speed   = 0.0f;      // 拨盘转速(转子°/s)
+volatile float   dbg_lat_dial_speed = 0.0f;      // 过弹那一刻的拨盘转速(转子°/s) —— 入射速度的代理
+volatile float   dbg_lat_dial_angle = 0.0f;      // 过弹那一刻的拨盘累计角度(转子度)
 
 /* ---- [新增] 打弹时云台后仰幅度测?同样?1kHz 里采,?ShootLatencyDetect) ---- */
 /* 打弹瞬间弹丸反作用力会把枪口往上顶,云台 IMU ?Pitch 会出现一个快速偏?
@@ -244,8 +261,17 @@ void ShootLatencyKick(void)
     dbg_lat_drop_r = 0.0f;
     dbg_lat_n    = 0;
     dbg_lat_last = -1.0f;
+    dbg_lat_dial_speed = 0.0f;
+    dbg_lat_dial_angle = 0.0f;
     last_hit_ms  = -1.0e9f;   /* 清掉不应期,保证本发第一次过弹一定能被记到 */
     lat_armed    = 1;
+
+    /* [诊断] 窗口内统计初值: 最小转速=当前值, 最大落差=0 */
+    dbg_lat_armed  = 1;
+    dbg_lat_sl_min = fabsf(friction_l->measure.speed_aps);
+    dbg_lat_sr_min = fabsf(friction_r->measure.speed_aps);
+    dbg_lat_dl_max = 0.0f;
+    dbg_lat_dr_max = 0.0f;
 
     /* 后仰幅度:以触发瞬间的 Pitch 为基?*/
     if (imu_att == 0)
@@ -307,6 +333,7 @@ void ShootLatencyDetect(void)
 
     if (!lat_armed)
     {
+        dbg_lat_armed = 0;
         lat_win_l[lat_win_i] = sl;
         lat_win_r[lat_win_i] = sr;
         lat_win_i = (uint8_t)((lat_win_i + 1) % LAT_BASE_N);
@@ -316,6 +343,12 @@ void ShootLatencyDetect(void)
     dl = bl - sl;
     dr = br - sr;
     t_ms = DWT_GetTimeline_ms() - lat_t0;
+
+    /* [诊断] 窗口内: 不管够不够阈值都记 —— 最小转速 / 最大落差 */
+    if (sl < dbg_lat_sl_min) dbg_lat_sl_min = sl;
+    if (sr < dbg_lat_sr_min) dbg_lat_sr_min = sr;
+    if (dl > dbg_lat_dl_max) dbg_lat_dl_max = dl;
+    if (dr > dbg_lat_dr_max) dbg_lat_dr_max = dr;
 
     /* [新增] 急停档不检测: 峰保基线对"正常降速"同样敏感, 若此时摩擦轮被关掉,
      * 40000 -> 0 的过程会被当成一次过弹. 急停时本来就该没有过弹. */
@@ -366,6 +399,8 @@ void ShootLatencyDetect(void)
             dbg_lat_drop = lat_evt_max;
             dbg_lat_drop_l = lat_evt_max_l;
             dbg_lat_drop_r = lat_evt_max_r;
+            dbg_lat_dial_speed = shoot_feedback_data.loader_speed; /* 过弹瞬间的拨盘转速 */
+            dbg_lat_dial_angle = shoot_feedback_data.loader_angle;
         }
     }
     else
@@ -379,7 +414,10 @@ void ShootLatencyDetect(void)
     lat_win_i = (uint8_t)((lat_win_i + 1) % LAT_BASE_N);
 
     if (t_ms > LAT_WINDOW_MS)
+    {
         lat_armed = 0;
+        dbg_lat_armed = 0;
+    }
 }
 
 /* ==================== [修复] 停止后残留积分导致松手反向加?==================== */
@@ -408,16 +446,16 @@ void ShootInit()
         },
         .controller_param_init_config = {
             .speed_PID = {
-                .Kp = 16, // 8 -> 16 (调硬: 过弹掉速更浅/恢复更快)
-                .Ki = 1.0, // 0.5 -> 1.0
+                .Kp = 8, // 8 -> 16 (调硬: 过弹掉速更浅/恢复更快)
+                .Ki = 0.5, // 0.5 -> 1.0
                 .Kd = 0,
                 .Improve = PID_Integral_Limit,
                 .IntegralLimit = 10000,
                 .MaxOut = 16384, // 15000 -> 16384 (C620 电流命令满量程)
             },
             .current_PID = {
-                .Kp = 1.5, // 0.7 -> 1.5 (调硬: 过弹瞬间实际电流只到 ~7000, 有空间)
-                .Ki = 0.2, // 0.1 -> 0.2
+                .Kp = 0.7, // 0.7 -> 1.5 (调硬: 过弹瞬间实际电流只到 ~7000, 有空间)
+                .Ki = 0.1, // 0.1 -> 0.2
                 .Kd = 0,
                 .Improve = PID_Integral_Limit,
                 .IntegralLimit = 10000,
@@ -664,6 +702,9 @@ void ShootTask()
    {
     shoot_feedback_data = *(Shoot_Upload_Data_s *)CANCommGet(shoot_can_comm);
    }
+    /* 拨盘遥测 (VarScope 直读): 0x313 回传的拨盘角度/转速 */
+    dbg_loader_angle = shoot_feedback_data.loader_angle;
+    dbg_loader_speed = shoot_feedback_data.loader_speed;
 
     // 反馈数据,目前暂时没有要设定的反馈数据,后续可能增加应用离线监测以及卡弹反馈
     PubPushMessage(shoot_pub, (void *)&shoot_feedback_data);

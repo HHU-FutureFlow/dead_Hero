@@ -14,6 +14,7 @@ static attitude_t *gimba_IMU_data;
 static DM4310MotorInstance *pitch_motor;
 
 static PIDInstance pitch_angle_pid, pitch_speed_pid;
+/* pitch: 18/1.8 + 3.0 试过也抖 -> 回退到加硬前的 14/1.5 + 2.2 */
 static PID_Init_Config_s pitch_angle_cfg = {
     .Kp = 14.0f, .Ki = 1.5f, .Kd = 0,
     .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
@@ -47,6 +48,9 @@ volatile float dbg_imu_q[4];
  *   yaw_angle_deg        = IMU 累计航向角 YawTotalAngle (底盘 yaw 位置环用的就是它) */
 volatile float yaw_angle_target_deg = 0.0f;
 volatile float yaw_angle_deg = 0.0f;
+/* yaw 电机编码器单圈角(0~360°, 度, 来自底盘板 0x351): 不漂的机械参考;
+ * 和 IMU YawTotalAngle 对比可判"枪口偏了"是真转了(编码器也变)还是 IMU 漂了(编码器不变) */
+volatile float dbg_yaw_single_round_deg = 0.0f;
 
 typedef enum { EN_DISABLED = 0, EN_CLEARING, EN_ENABLING, EN_ENABLED } DMEnableState_e;
 static DMEnableState_e pitch_en_state;
@@ -229,6 +233,7 @@ void GimbalTask(void)
         yaw_feedback_recv = *(Yaw_Upload_Data_s *)CANCommGet(yaw_can_comm);
         yaw_motor_single_round_angle = yaw_feedback_recv.yaw_motor_single_round_angle;
     }
+    dbg_yaw_single_round_deg = (float)yaw_motor_single_round_angle;
 
     float psingle = pfb.online ? fmodf(pfb.position * RAD_2_DEGREE, 360.0f) : 0.0f;
     if (psingle < 0)

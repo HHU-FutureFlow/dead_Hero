@@ -265,6 +265,10 @@ void PowerControl()
                 pid_measure = measure->speed_aps / 6.0f; // 电机的速度单位是度每秒,转换为rpm
             // 更新pid_ref进入下一个环
             pid_ref = PIDCalculate(&motor_controller->speed_PID, pid_measure, pid_ref);
+            /* 力控底盘: 电流前馈(惯性/摩擦), 来自 chassis_feedforward 的 chassis_ff_* */
+            if ((motor_setting->feedforward_flag & CURRENT_FEEDFORWARD) &&
+                motor_controller->current_feedforward_ptr)
+                pid_ref += *motor_controller->current_feedforward_ptr;
             initial_torque[i] = pid_ref;
             power_control_out[i] = pid_ref;
             A = K1[i] * initial_torque[i] * initial_torque[i];

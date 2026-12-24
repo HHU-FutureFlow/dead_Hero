@@ -1,5 +1,6 @@
 #include "chassis.h"
 #include "robot_def.h"
+#include "chassis_feedforward.h"
 #include "power_control.h"
 #include "n630.h"
 #include "super_cap.h"
@@ -64,6 +65,11 @@ volatile float chassis_debug_motor_speed_lf;
 volatile float chassis_debug_motor_speed_rf;
 volatile float chassis_debug_motor_speed_lb;
 volatile float chassis_debug_motor_speed_rb;
+/* 力控底盘: 四轮电流前馈输出 (VarScope 直读) */
+volatile float chassis_debug_ff_lf;
+volatile float chassis_debug_ff_rf;
+volatile float chassis_debug_ff_lb;
+volatile float chassis_debug_ff_rb;
 
 static void UpdateChassisDebugData()
 {
@@ -84,6 +90,10 @@ static void UpdateChassisDebugData()
     chassis_debug_motor_speed_rf = motor_rf->measure.speed_aps;
     chassis_debug_motor_speed_lb = motor_lb->measure.speed_aps;
     chassis_debug_motor_speed_rb = motor_rb->measure.speed_aps;
+    chassis_debug_ff_lf = chassis_ff_lf;
+    chassis_debug_ff_rf = chassis_ff_rf;
+    chassis_debug_ff_lb = chassis_ff_lb;
+    chassis_debug_ff_rb = chassis_ff_rb;
 }
 
 static float OutputShaftSpeedToMotorRef(float output_shaft_speed)
@@ -121,11 +131,13 @@ void ChassisInit()
             .speed_feedback_source = MOTOR_FEED,
             .outer_loop_type = SPEED_LOOP,
             .close_loop_type = SPEED_LOOP,
+            .feedforward_flag = CURRENT_FEEDFORWARD, /* 力控底盘: 电流前馈(惯性/摩擦) */
 #else
             .angle_feedback_source = MOTOR_FEED,
             .speed_feedback_source = MOTOR_FEED,
             .outer_loop_type = SPEED_LOOP,
             .close_loop_type = SPEED_LOOP,
+            .feedforward_flag = CURRENT_FEEDFORWARD, /* 力控底盘: 电流前馈(惯性/摩擦) */
 #endif
         },
 #if CHASSIS_USE_N630_VESC
@@ -137,6 +149,7 @@ void ChassisInit()
 
     chassis_motor_config.can_init_config.tx_id = 1;
     chassis_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
+    chassis_motor_config.controller_param_init_config.current_feedforward_ptr = &chassis_ff_lf;
 
 #if CHASSIS_USE_N630_VESC
     motor_lf = N630MotorInit(&chassis_motor_config);
@@ -147,6 +160,7 @@ void ChassisInit()
 
     chassis_motor_config.can_init_config.tx_id = 2;
     chassis_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
+    chassis_motor_config.controller_param_init_config.current_feedforward_ptr = &chassis_ff_rf;
 #if CHASSIS_USE_N630_VESC
     motor_rf = N630MotorInit(&chassis_motor_config);
 #else
@@ -155,6 +169,7 @@ void ChassisInit()
 
     chassis_motor_config.can_init_config.tx_id = 3;
     chassis_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
+    chassis_motor_config.controller_param_init_config.current_feedforward_ptr = &chassis_ff_lb;
 #if CHASSIS_USE_N630_VESC
     motor_lb = N630MotorInit(&chassis_motor_config);
 #else
@@ -163,11 +178,15 @@ void ChassisInit()
 
     chassis_motor_config.can_init_config.tx_id = 4;
     chassis_motor_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
+    chassis_motor_config.controller_param_init_config.current_feedforward_ptr = &chassis_ff_rb;
 #if CHASSIS_USE_N630_VESC
     motor_rb = N630MotorInit(&chassis_motor_config);
 #else
     motor_rb = PowerControlInit(&chassis_motor_config);
 #endif
+
+    /* 力控底盘: 前馈模块初始化 (S 曲线设定值规划器; 惯性前馈开, 摩擦前馈待标定) */
+    ChassisFeedforwardInit();
 
     referee_data = UITaskInit(&huart6, &ui_data);
 
@@ -224,12 +243,27 @@ static void MecanumCalculate()
 }
 
 
+/* ==== 偏心小陀螺: 旋转中心 = yaw 轴 (相对底盘几何中心偏后 130mm) ====
+ * 原来 wz 项四轮统一用 WHEEL_DIST_TO_CENTER(180) → 模型是绕底盘中心转.
+ * 偏心: 每轮 k_i = 180 + Δ_i,  Δ_i = cy·u_ix − cx·u_iy
+ *   (cx, cy) = yaw 轴相对底盘几何中心的位置 (mm, x 前正 / y 左正)
+ *   u_i = 各轮线性项的方向 (-g 的符号约定): LF(-s,-s) RF(+s,-s) LB(-s,+s) RB(+s,+s), s=√2/2
+ * 实测: 先取 cx=-130 时旋转中心跑到了"中心前 130" (反了) → 取反 cx=+130 (等效前后对调):
+ *      前轮 LF/RF = 180+91.9 = 271.9 ; 后轮 LB/RB = 180-91.9 = 88.1 → 旋转中心在中心后 130 = yaw 轴 */
+#define YAW_OFFSET_X (130.0f) /* mm: 公式用 +130 才让中心落在 -130(yaw 轴, 偏后) — 实测对号 */
+#define YAW_OFFSET_Y (0.0f)    /* mm, 左正 */
+#define HALF_SQRT2 0.70710678f
+#define OMNI_K_LF (WHEEL_DIST_TO_CENTER + HALF_SQRT2 * (YAW_OFFSET_X - YAW_OFFSET_Y))
+#define OMNI_K_RF (WHEEL_DIST_TO_CENTER + HALF_SQRT2 * (YAW_OFFSET_X + YAW_OFFSET_Y))
+#define OMNI_K_LB (WHEEL_DIST_TO_CENTER - HALF_SQRT2 * (YAW_OFFSET_X + YAW_OFFSET_Y))
+#define OMNI_K_RB (WHEEL_DIST_TO_CENTER + HALF_SQRT2 * (YAW_OFFSET_Y - YAW_OFFSET_X))
+
 static void OmniCalculate()
 {
-    vt_lf = (-sqrt(2.0f) / 2.0f * chassis_vx - sqrt(2.0f) / 2.0f * chassis_vy + chassis_cmd_recv.wz * DEGREE_2_RAD * WHEEL_DIST_TO_CENTER) / RADIUS_WHEEL;
-    vt_rf = (sqrt(2.0f) / 2.0f * chassis_vx - sqrt(2.0f) / 2.0f * chassis_vy + chassis_cmd_recv.wz * DEGREE_2_RAD * WHEEL_DIST_TO_CENTER) / RADIUS_WHEEL;
-    vt_lb = (-sqrt(2.0f) / 2.0f * chassis_vx + sqrt(2.0f) / 2.0f * chassis_vy + chassis_cmd_recv.wz * DEGREE_2_RAD * WHEEL_DIST_TO_CENTER) / RADIUS_WHEEL;
-    vt_rb = (sqrt(2.0f) / 2.0f * chassis_vx + sqrt(2.0f) / 2.0f * chassis_vy + chassis_cmd_recv.wz * DEGREE_2_RAD * WHEEL_DIST_TO_CENTER) / RADIUS_WHEEL;
+    vt_lf = (-sqrt(2.0f) / 2.0f * chassis_vx - sqrt(2.0f) / 2.0f * chassis_vy + chassis_cmd_recv.wz * DEGREE_2_RAD * OMNI_K_LF) / RADIUS_WHEEL;
+    vt_rf = (sqrt(2.0f) / 2.0f * chassis_vx - sqrt(2.0f) / 2.0f * chassis_vy + chassis_cmd_recv.wz * DEGREE_2_RAD * OMNI_K_RF) / RADIUS_WHEEL;
+    vt_lb = (-sqrt(2.0f) / 2.0f * chassis_vx + sqrt(2.0f) / 2.0f * chassis_vy + chassis_cmd_recv.wz * DEGREE_2_RAD * OMNI_K_LB) / RADIUS_WHEEL;
+    vt_rb = (sqrt(2.0f) / 2.0f * chassis_vx + sqrt(2.0f) / 2.0f * chassis_vy + chassis_cmd_recv.wz * DEGREE_2_RAD * OMNI_K_RB) / RADIUS_WHEEL;
 }
 
 
@@ -294,7 +328,7 @@ void ChassisTask()
         chassis_cmd_recv.wz = -1.5f * chassis_cmd_recv.offset_angle * abs(chassis_cmd_recv.offset_angle);
         break;
     case CHASSIS_ROTATE:
-        chassis_cmd_recv.wz = 400;
+        chassis_cmd_recv.wz = chassis_cmd_recv.chassis_rotate_wz; // 小陀螺转速由云台板经 0x312 下发 (VR6)
         break;
     default:
         break;
@@ -330,6 +364,25 @@ void ChassisTask()
 #else
     OmniCalculate();
 #endif
+
+    /* 力控底盘: 四轮期望/实测轮速 → 前馈模块 (算出 chassis_ff_* 电流前馈)
+     * 期望轮速用规划后的 vt_ff (CHASSIS_FF_USE_PLANNED_REF=1 时回写) */
+    {
+        float vt_ff[4] = {vt_lf, vt_rf, vt_lb, vt_rb};
+        float v_meas_ff[4] = {
+            MotorSpeedToOutputShaftSpeed(motor_lf->measure.speed_aps),
+            MotorSpeedToOutputShaftSpeed(motor_rf->measure.speed_aps),
+            MotorSpeedToOutputShaftSpeed(motor_lb->measure.speed_aps),
+            MotorSpeedToOutputShaftSpeed(motor_rb->measure.speed_aps),
+        };
+        ChassisFeedforward(vt_ff, v_meas_ff);
+#if CHASSIS_FF_USE_PLANNED_REF
+        vt_lf = vt_ff[0];
+        vt_rf = vt_ff[1];
+        vt_lb = vt_ff[2];
+        vt_rb = vt_ff[3];
+#endif
+    }
 
     target_lf = vt_lf;
     now_lf = MotorSpeedToOutputShaftSpeed(motor_lf->measure.speed_aps);

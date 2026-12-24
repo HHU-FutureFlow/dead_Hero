@@ -42,6 +42,10 @@
 #define REDUCTION_RATIO_WHEEL 14.0f // 电机减速比,因为编码器量测的是转子的速度而不是输出轴的速度故需进行转换
 #define WHEEL_DIST_TO_CENTER  180
 
+/* 力控底盘: 整车动力学参数 (从 Omni 步兵移植, 重装需实测/标定后修正) */
+#define CHASSIS_MASS        20.0f   // 整车质量 kg, TODO: 称重实测 (Omni 步兵=15)
+#define CHASSIS_ROT_INERTIA 0.45f   // 绕 yaw 轴转动惯量 kg·m^2, TODO: 辨识 (Omni 步兵=0.30)
+
 #define KEYBOARD_CHASSIS_BASE_SPEED 500.0f
 #define KEYBOARD_SHIFT_SPEED_SCALE 1.6f
 
@@ -145,6 +149,7 @@ typedef struct
     float offset_angle; // 底盘和归中位置的夹角
     chassis_mode_e chassis_mode;
     int chassis_speed_buff;
+    float chassis_rotate_wz; // 小陀螺转速(deg/s), 仅 CHASSIS_ROTATE 模式用; 符号=方向 (两板结构体须一致)
     // UI部分
     //  ...
 

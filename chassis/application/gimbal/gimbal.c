@@ -43,6 +43,7 @@ static Yaw_Ctrl_Cmd_s yaw_cmd_recv;
 static Yaw_Upload_Data_s yaw_feedback_send;
 
 static PIDInstance yaw_angle_pid, yaw_speed_pid;
+/* yaw 刚度试过 22/2.0 + 4.0、20/1.8 + 3.4 都会抖 -> 回退到加硬前的 14/1.5 + 2.2 */
 static PID_Init_Config_s yaw_angle_cfg = {
     .Kp = 14.0f,
     .Ki = 1.5f,

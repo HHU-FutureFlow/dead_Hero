@@ -17,7 +17,7 @@
 // 遥控器数据
 static RC_ctrl_t rc_ctrl[2];     //[0]:当前数据TEMP,[1]:上一次的数据LAST.用于按键持续按下和切换的判断
 // Global scalar telemetry, independent of chassis test modes.
-volatile int16_t rc_right_x, rc_right_y, rc_left_x, rc_left_y, rc_dial;
+volatile int16_t rc_right_x, rc_right_y, rc_left_x, rc_left_y, rc_dial, rc_vr6;
 volatile unsigned int rc_switch_left, rc_switch_right, rc_switch_spin, rc_switch_7, rc_online;
 
 static void RemoteControlUpdateMonitor(uint8_t online)
@@ -28,6 +28,7 @@ static void RemoteControlUpdateMonitor(uint8_t online)
     rc_left_x = online ? rc_ctrl[TEMP].rc.rocker_l_ : 0;
     rc_left_y = online ? rc_ctrl[TEMP].rc.rocker_l1 : 0;
     rc_dial = online ? rc_ctrl[TEMP].rc.dial : 0;
+    rc_vr6 = online ? rc_ctrl[TEMP].rc.vr6 : 0;
     rc_switch_left = online ? rc_ctrl[TEMP].rc.switch_left : 0;
     rc_switch_right = online ? rc_ctrl[TEMP].rc.switch_right : 0;
     rc_switch_spin = online ? rc_ctrl[TEMP].rc.switch_spin : 0;
@@ -89,6 +90,7 @@ static void sbus_to_rc(const uint8_t *b)
     rc_ctrl[TEMP].rc.switch_spin = SbusSwitch(SbusAxis(b, SBUS_SPIN_CHANNEL_INDEX));
     rc_ctrl[TEMP].rc.switch_7 = SbusSwitch(SbusAxis(b, 6)); // CH7
     rc_ctrl[TEMP].rc.dial = SbusAxis(b, 4); // CH5 / VrA
+    rc_ctrl[TEMP].rc.vr6 = SbusAxis(b, 5);  // CH6 / VR6 (小陀螺)
     memcpy(&rc_ctrl[LAST], &rc_ctrl[TEMP], sizeof(RC_ctrl_t));
 }
 #else
