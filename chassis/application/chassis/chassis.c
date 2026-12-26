@@ -71,6 +71,36 @@ volatile float chassis_debug_ff_rf;
 volatile float chassis_debug_ff_lb;
 volatile float chassis_debug_ff_rb;
 
+/* ==== 直行纠偏 v2 (2026-12-26): "航向保持 + 阻尼" ====
+ * 平移档(CHASSIS_NO_FOLLOW)时: 云台被 yaw 环定住 → offset 的变化就是底盘在偏航.
+ * 起步时记下 offset 当期望航向 offset_ref; 跑动中:
+ *     e    = offset − offset_ref               航向偏差 (°)
+ *     rate = d(offset)/dt 的一阶低通            偏航角速度 (°/s, 1° 量化 → 需低通)
+ *     wz  += KP·e + KD·rate                      (符号: +wz 使 offset 降)
+ *   · P 项(航向保持): 偏一点就拉, 平衡在 e = 自然漂移率/KP → "偏 1~2° 就停住"
+ *   · D 项(阻尼): 压住转速, 减小超调/来回摆
+ * 门控:
+ *   · 只在 NO_FOLLOW + 平移时生效; 停车/换档 → 清 rate, 下次起步重新取基准
+ *   · |rate| ≥ RATE_MAX (在转云台) → 不纠偏, 基准重新对齐当前 offset
+ *   · |e| > E_MAX (偏很多) → 认为是你有意转云台, 基准重新对齐
+ *   · 输出限幅 ±CORR_MAX; 单拍 |Δoffset| > DOFF_MAX 当脏数据丢弃
+ * ⚠ 不能按"速率"判脏数据: offset 1° 量化 @200Hz → 正常跳 1° 的瞬时速率就是 200°/s
+ *   (曾用 RAW_MAX=120°/s → 把正常信号全滤没了, wz 恒 0, 纠偏失效)
+ * 若实测"越纠越转" → 把 YAW_CORR_SIGN 改 -1.0. */
+#define YAW_CORR_SIGN        (+1.0f)
+#define YAW_HOLD_KP          1.0f    /* 航向保持 P: wz(°/s) = KP × (offset−ref)(°) */
+#define YAW_HOLD_KD          1.0f    /* 阻尼 D: wz += KD × rate(°/s) */
+#define YAW_HOLD_E_MAX       8.0f    /* |e| 超这个 → 当作有意转向, 重新取基准 */
+#define YAW_CORR_RATE_MAX    8.0f    /* |rate| 超这个 → 当作在转云台, 不补 */
+#define YAW_CORR_V_MIN       30.0f   /* |vx|+|vy| 超这个 (mm/s) 才补 */
+#define YAW_CORR_TAU         0.20f   /* 速率一阶低通时间常数 (s) */
+#define YAW_CORR_MAX         4.0f    /* 纠偏量限幅 ±°/s (防 12-26 24.9s 那种 -62°/s 尖刺) */
+#define YAW_CORR_DOFF_MAX    2.0f    /* 单拍 |Δoffset| 超这个 → 当脏数据丢弃该拍 */
+/* VarScope: offset 变化率估计(°/s) / 本拍加到 wz 的纠偏量(°/s) / 航向偏差(°) */
+volatile float chassis_debug_yaw_rate;
+volatile float chassis_debug_yaw_corr;
+volatile float chassis_debug_yaw_err;
+
 static void UpdateChassisDebugData()
 {
     chassis_debug_wz = chassis_cmd_recv.wz;
@@ -258,12 +288,44 @@ static void MecanumCalculate()
 #define OMNI_K_LB (WHEEL_DIST_TO_CENTER - HALF_SQRT2 * (YAW_OFFSET_X + YAW_OFFSET_Y))
 #define OMNI_K_RB (WHEEL_DIST_TO_CENTER + HALF_SQRT2 * (YAW_OFFSET_Y - YAW_OFFSET_X))
 
+/* ==== 四轮配平 (2026-12-26 第2版: "前后配平") ====
+ * 12-26 ember/wasd 按“实际转向”复核: 残余随运动方向变 (方向相关的, 不是固定左右差)
+ *   C = 四轮“同向”残差 (C<0 左旋 / C>0 右旋), C ≈ wz(°/s) / 19
+ *   前进: C≈−0.02 (左旋, 只偏 1~2° 就停)      后退: C≈+0.095 (右旋, 累积到 8~9°)
+ *   左移: C≈−0.11 (左旋)                       右移: C≈+0.12 (右旋)
+ * 对 13 段做最小二乘: C ≈ −1.27%·a − 3.81%·b
+ *   · 左右项 a: 左略快 ~1.3% → 前进左旋 / 后退右旋
+ *   · 前后项 b: 前快后慢 ~3.8% → 左移左旋 / 右移右旋
+ *     实测左移/右移时前轮|ω|比后轮大 ~7.5% (例: 左移 前 3.41 vs 后 3.14)
+ *     ← “重心偏后”→ 后轮负载大 → 横向滚子阻力大 → 后轮慢 ✓
+ *   · 前进时 b≈0, 只剩小的左右项 → 1~2°; 后退时叠加 → 一路累积
+ * 修法: 旧的 左右 1.015/0.985 改成 前/后 配平 (左右拉平):
+ *   LF 0.964  RF 0.960  LB 1.040  RB 1.036   (旧值 ×(1−g), g: LF+5.1% RF+2.5% LB−2.5% RB−5.1%)
+ * ⚠ 只影响 vt (速度环给定), 不动 wz 的偏心 K 项。
+ *
+ * --- 第3版 (12-26 20:45 lr/fb 实测, 当时直行纠偏因 guard bug 是死的) ---
+ *   新 trim(0.96/1.04) 过头: 左移 C −0.11→+0.19(翻号), 右移 +0.12→−0.13, 前进 −0.02→+0.036
+ *   拟合: 旧 trim δ_LR=+1.27% δ_FR=+3.81%  →  新 trim δ_LR=+0.07% δ_FR=−4.86%
+ *   → 左右已到位(保留), 前后过头(回退一半): 对数线性插值得
+ *     LF 0.984  RF 0.981  LB 1.017  RB 1.015   (LR≈1.003, FR≈0.967)
+ *   ⚠ 注意 trim 对 "前后" 的灵敏度 ~1.1, 对 "左右" 只有 ~0.46 → 别按同一个比例调 */
+#define OMNI_TRIM_LF 0.984f
+#define OMNI_TRIM_LB 1.017f
+#define OMNI_TRIM_RF 0.981f
+#define OMNI_TRIM_RB 1.015f
+
 static void OmniCalculate()
 {
     vt_lf = (-sqrt(2.0f) / 2.0f * chassis_vx - sqrt(2.0f) / 2.0f * chassis_vy + chassis_cmd_recv.wz * DEGREE_2_RAD * OMNI_K_LF) / RADIUS_WHEEL;
     vt_rf = (sqrt(2.0f) / 2.0f * chassis_vx - sqrt(2.0f) / 2.0f * chassis_vy + chassis_cmd_recv.wz * DEGREE_2_RAD * OMNI_K_RF) / RADIUS_WHEEL;
     vt_lb = (-sqrt(2.0f) / 2.0f * chassis_vx + sqrt(2.0f) / 2.0f * chassis_vy + chassis_cmd_recv.wz * DEGREE_2_RAD * OMNI_K_LB) / RADIUS_WHEEL;
     vt_rb = (sqrt(2.0f) / 2.0f * chassis_vx + sqrt(2.0f) / 2.0f * chassis_vy + chassis_cmd_recv.wz * DEGREE_2_RAD * OMNI_K_RB) / RADIUS_WHEEL;
+
+    /* 四轮配平: 左轮慢→目标抬高, 右轮快→目标压低 */
+    vt_lf *= OMNI_TRIM_LF;
+    vt_rf *= OMNI_TRIM_RF;
+    vt_lb *= OMNI_TRIM_LB;
+    vt_rb *= OMNI_TRIM_RB;
 }
 
 
@@ -351,6 +413,64 @@ void ChassisTask()
         motor_rb->motor_controller.speed_PID.ITerm = 0.0f;
     }
     chassis_cmd_zero_last = chassis_cmd_zero_now;
+
+    /* ==== 直行纠偏 v2 (2026-12-26): 航向保持(P) + 阻尼(D), 基准 = 起步时的 offset ==== */
+    {
+        static float yaw_off_prev = 0.0f;
+        static float yaw_t_prev = 0.0f;
+        static float yaw_rate_f = 0.0f;
+        static float yaw_off_ref = 0.0f;
+        static uint8_t yaw_corr_init = 0;
+        static uint8_t yaw_moving_last = 0;
+
+        float yaw_now = DWT_GetTimeline_ms();
+        float yaw_dt = (yaw_now - yaw_t_prev) * 0.001f;
+        float yaw_off = chassis_cmd_recv.offset_angle;
+        float corr = 0.0f;
+        float e = 0.0f;
+
+        if (yaw_corr_init && yaw_dt > 0.0005f && yaw_dt < 0.05f)
+        {
+            float d_off = yaw_off - yaw_off_prev;
+            /* offset 只有 1° 分辨率(200Hz): 正常跳 1° 的瞬时速率就是 200°/s → 只能按单拍跳变量判脏数据 */
+            if (fabsf(d_off) <= YAW_CORR_DOFF_MAX)
+            {
+                float rate_raw = d_off / yaw_dt;
+                yaw_rate_f += (rate_raw - yaw_rate_f) * (yaw_dt / (YAW_CORR_TAU + yaw_dt));
+            }
+
+            float vmag = fabsf(chassis_cmd_recv.vx) + fabsf(chassis_cmd_recv.vy);
+            uint8_t moving = (chassis_cmd_recv.chassis_mode == CHASSIS_NO_FOLLOW &&
+                              vmag > YAW_CORR_V_MIN);
+            if (moving)
+            {
+                if (!yaw_moving_last)   /* 刚起步: 当前 offset = 期望航向 */
+                    yaw_off_ref = yaw_off;
+
+                e = yaw_off - yaw_off_ref;
+                if (fabsf(e) > YAW_HOLD_E_MAX || fabsf(yaw_rate_f) >= YAW_CORR_RATE_MAX)
+                {
+                    /* 偏太多 / 正在快速转云台 → 认为是你有意转, 基准对齐当前 offset */
+                    yaw_off_ref = yaw_off;
+                    e = 0.0f;
+                }
+                corr = YAW_CORR_SIGN * (YAW_HOLD_KP * e + YAW_HOLD_KD * yaw_rate_f);
+                LIMIT_MIN_MAX(corr, -YAW_CORR_MAX, YAW_CORR_MAX);
+                chassis_cmd_recv.wz += corr;
+            }
+            else
+            {
+                yaw_rate_f = 0.0f;   /* 停车/换档: 清零; 下次起步重新取基准 */
+            }
+            yaw_moving_last = moving;
+        }
+        yaw_corr_init = 1;
+        yaw_off_prev = yaw_off;
+        yaw_t_prev = yaw_now;
+        chassis_debug_yaw_rate = yaw_rate_f;
+        chassis_debug_yaw_corr = corr;
+        chassis_debug_yaw_err = e;
+    }
 
     static float sin_theta, cos_theta;
     cos_theta = arm_cos_f32(chassis_cmd_recv.offset_angle * DEGREE_2_RAD);

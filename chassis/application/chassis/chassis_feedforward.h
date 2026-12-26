@@ -280,8 +280,27 @@
  * 结论: 取 145 (三轮互相印证, k 已收敛到 1.10)
  * 注: 短段(信号切换的碎段)噪声大、会拉低中位数; 以时长>0.3s 的长段为准
  * 状态: ✅ 标定完成, 已切回工作模式(上方 CALIB_MODE=0) -- 2026-10-05 */
-/* [重装] 步兵=145 → 先按质量比例估 190 (假设 20kg), TODO: 上车标定 */
-#define CHASSIS_FF_GAIN (190.0f)
+/* [重装] 步兵=145 → 按 20kg 估 190 太大(1224 实测起步超调到 7+ rad/s, 目标 5.9)
+ * → 1226 起 trial: GAIN=80 (约一半) 再标定. */
+#define CHASSIS_FF_GAIN (80.0f)
+
+/* ==== 分轮前馈 (2026-12-26): 每个轮子各自一套系数/偏置 ====
+ * 为什么: 四轮之间有固有差异 (前/后、左/右; "重心偏后"→后轮负载/摩擦大).
+ * 除了改 vt 的"配平"(速度给定)之外, 也可以直接在【电流前馈】上逐轮补偿:
+ *   GAIN_x : 每轮自己的惯性前馈增益  (只影响加减速瞬态)
+ *   BIAS_x : 每轮恒定电流偏置 [counts, 同 chassis_ff_*] (稳态也生效:
+ *            相当于"这轮天生阻力大/小"的力矩补偿 —— 速度环积分有 3000 限幅且建得慢,
+ *            所以稳态下直接加电流偏置是有效的)
+ * 默认: 增益=CHASSIS_FF_GAIN(四轮相同), 偏置=0 → 行为和不分轮完全一样.
+ * 顺序: LF, RF, LB, RB (同 chassis_ff_lf/rf/lb/rb) */
+#define CHASSIS_FF_GAIN_LF (CHASSIS_FF_GAIN)
+#define CHASSIS_FF_GAIN_RF (CHASSIS_FF_GAIN)
+#define CHASSIS_FF_GAIN_LB (CHASSIS_FF_GAIN)
+#define CHASSIS_FF_GAIN_RB (CHASSIS_FF_GAIN)
+#define CHASSIS_FF_BIAS_LF (0.0f)
+#define CHASSIS_FF_BIAS_RF (0.0f)
+#define CHASSIS_FF_BIAS_LB (0.0f)
+#define CHASSIS_FF_BIAS_RB (0.0f)
 
 /* ==================================================================
  *  二.5、前馈输出低通滤波 (2026-10-06 加, 解决"顿挫")
@@ -331,7 +350,7 @@
  *   EN_VISC   : b  = 6.70 三轮标定完成 -> 启用
  *   三项线性叠加 = 完整的物理效应补偿(惯性+库仑+粘滞)
  *   ⚠️ 千万别再回 0, 否则标定成果白费(值填了但不生效) */
-#define CHASSIS_FF_EN_INERTIA (1) // 模块1: 惯性
+#define CHASSIS_FF_EN_INERTIA (1) // 模块1: 惯性 ← [1226] 1->0 排查完再开回: GAIN 改 80 试标定
 #define CHASSIS_FF_EN_COULOMB (0) // 模块2: 库仑 ← [重装] 先关, 标定后再开 (omni=1)
 #define CHASSIS_FF_EN_VISC    (0) // 模块3: 粘滞 ← [重装] 先关, 标定后再开 (omni=1)
 
@@ -498,7 +517,7 @@
  *    代价: 推杆快速来回时参考会滞后于摇杆, 表现为"慢半拍";
  *          若追求最跟手的响应, 应该用 0。
  * 注: 改 1 后 vt_lf 记录的是**规划速度**, 不再是摇杆原值。 */
-#define CHASSIS_FF_USE_PLANNED_REF (1)
+#define CHASSIS_FF_USE_PLANNED_REF (1) /* [1226] 回 1: 和 fixthat 测试时同配置 (S曲线开, 惯性FF关), 只加四轮配平 */
 
 /* ==================================================================
  *  三、标定专用:速度信号的幅值(单位与 vt_* 相同)

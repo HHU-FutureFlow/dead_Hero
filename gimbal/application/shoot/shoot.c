@@ -471,11 +471,14 @@ void ShootInit()
             .motor_reverse_flag = MOTOR_DIRECTION_NORMAL,
         },
         .motor_type = M3508};
-    friction_config.can_init_config.tx_id = 1;
+    /* [改 2026-12-25] 实际接线: 左摩擦轮 = CAN tx_id 2, 右摩擦轮 = tx_id 1 (之前变量名接反了).
+     * 只交换变量名: 每个 tx_id 对应的方向标志不变 (tx1=NORMAL, tx2=REVERSE). */
+    friction_config.can_init_config.tx_id = 2;  // 左摩擦轮 (tx_id 2 -> 反馈 0x202)
+    friction_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_REVERSE;
     friction_l = DJIMotorInit(&friction_config);
 
-    friction_config.can_init_config.tx_id = 2;  // 右摩擦轮,改txid和方向
-    friction_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_REVERSE;
+    friction_config.can_init_config.tx_id = 1;  // 右摩擦轮 (tx_id 1 -> 反馈 0x201)
+    friction_config.controller_setting_init_config.motor_reverse_flag = MOTOR_DIRECTION_NORMAL;
     friction_r = DJIMotorInit(&friction_config);
 
     // 两个 M2006 (CH7 拨杆拨下时转)

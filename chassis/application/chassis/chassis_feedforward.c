@@ -351,6 +351,11 @@ void ChassisFeedforward(float vt[CHASSIS_FF_MOTOR_NUM],
     float *ff_out[CHASSIS_FF_MOTOR_NUM] = {
         &chassis_ff_lf, &chassis_ff_rf, &chassis_ff_lb, &chassis_ff_rb,
     };
+    /* 分轮前馈 (2026-12-26): 每轮各自的惯性增益 / 恒定电流偏置 — 顺序 LF,RF,LB,RB */
+    static const float ff_gain[CHASSIS_FF_MOTOR_NUM] = {
+        CHASSIS_FF_GAIN_LF, CHASSIS_FF_GAIN_RF, CHASSIS_FF_GAIN_LB, CHASSIS_FF_GAIN_RB};
+    static const float ff_bias[CHASSIS_FF_MOTOR_NUM] = {
+        CHASSIS_FF_BIAS_LF, CHASSIS_FF_BIAS_RF, CHASSIS_FF_BIAS_LB, CHASSIS_FF_BIAS_RB};
 
     /* 用 DWT 获取真实控制周期(秒)
      * 注:本工具链下 uint32_t 等价于 unsigned long(不是 unsigned int),
@@ -449,7 +454,7 @@ void ChassisFeedforward(float vt[CHASSIS_FF_MOTOR_NUM],
         float tau_ff = 0.0f;
 
 #if CHASSIS_FF_EN_INERTIA
-        tau_ff += CHASSIS_FF_GAIN * a_ref; // 模块1: 惯性
+        tau_ff += ff_gain[i] * a_ref; // 模块1: 惯性 (分轮增益)
 #endif
 #if CHASSIS_FF_EN_COULOMB
         /* 库仑项的速度来源: 见 CHASSIS_FF_COULOMB_SRC 的说明
@@ -465,6 +470,9 @@ void ChassisFeedforward(float vt[CHASSIS_FF_MOTOR_NUM],
 #if CHASSIS_FF_EN_VISC
         tau_ff += CHASSIS_FF_VISC * v_plan; // 模块3: 粘滞
 #endif
+
+        /* 分轮恒定电流偏置 (2026-12-26): 逐轮补偿"阻力大/小"的固有差, 稳态也生效 */
+        tau_ff += ff_bias[i];
 
         /* 总输出限幅: 各模块相加后可能超出电流环上限, 必须 clamp */
         if (tau_ff > CHASSIS_FF_TAU_MAX)

@@ -209,7 +209,7 @@ void GimbalTask(void)
         float speed_ref = PIDCalculate(&pitch_angle_pid, pitch_measure, pitch_ref);
         pitch_speed_target_dps = speed_ref * RAD_2_DEGREE;
         float torque_pid = PIDCalculate(&pitch_speed_pid, -gimba_IMU_data->Gyro[0], speed_ref); /* 陀螺符号与编码器方向相反, 取负做阻尼 */
-        float torque = 1.0 * torque_pid + 2.0; /* + 重力前馈 ,方向反了就改成负的，2.0是力矩*/
+        float torque = 1.0 * torque_pid - 0.5; /* + 重力前馈 ,方向反了就改成负的，2.0是力矩*/
         pitch_torque_nm = torque;
         if (isfinite(torque))
             DM4310MotorSetTorque(pitch_motor, torque);
