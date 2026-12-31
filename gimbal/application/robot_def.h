@@ -47,7 +47,7 @@
 
 #define FRICTION_SPEED_REF_15 5000.0f
 #define FRICTION_SPEED_REF_18 20000.0f
-#define FRICTION_SPEED_REF_30 30000.0f /* 44000 -> 48000: 摩擦轮统一提速试试 (左轮再加 FRICTION_LEFT_BIAS=2000 -> 50000) */
+#define FRICTION_SPEED_REF_30 28000.0f /* 44000 -> 48000: 摩擦轮统一提速试试 (左轮再加 FRICTION_LEFT_BIAS=2000 -> 50000) */
 
 
 
@@ -127,6 +127,7 @@ typedef enum
     LOAD_1_BULLET,  // 单发
     LOAD_3_BULLET,  // 三发
     LOAD_BURSTFIRE, // 连发
+    LOAD_PRETURN,   // [1231] 自瞄档 SwD: 拨盘预转 210° (一次, 走完停住)
 } loader_mode_e;
 
 // 功率限制,从裁判系统获取,是否有必要保留
@@ -245,6 +246,16 @@ typedef struct
     float loader_angle;   // 拨盘累计角度(转子,度)
     float loader_speed;   // 拨盘转速(转子,度/秒)
     float loader_current; // 拨盘实际电流
+    /* [1231] 底盘拨盘状态回传: 0x313 顺便带上 → 云台板 VarScope 也能看 (单板诊断)
+     *   12 B → 20 B, 加 4B 帧头 = 24B → 仍 3 分片 @100Hz (原 2 分片 → +100 帧/s) */
+    uint8_t dial_load_mode;        // 底盘收到的 load_mode (0/2/4/5)
+    uint8_t dial_zero_state;       // 自动置零状态机 (0=IDLE)
+    uint8_t dial_zero_cnt;         // dbg_dial_zero_cnt 低 8 位 (看增减)
+    uint8_t dial_fault_cnt;        // dbg_dial_fault_cnt 低 8 位
+    uint8_t dial_fault_reason;     // 最近一次 fault 原因
+    uint8_t dial_dm_state;         // DM4340 反馈 state (0 正常)
+    uint8_t dial_stall_cnt;        // [1231] 卡滞检测触发次数 (低 8 位)
+    int16_t dial_speed_target_dps; // 拨盘目标转速 (拨盘侧 °/s)
 } Shoot_Upload_Data_s;
 typedef struct
 {

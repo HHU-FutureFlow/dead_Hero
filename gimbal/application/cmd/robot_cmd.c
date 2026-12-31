@@ -45,6 +45,14 @@ volatile float dbg_vision_pitch_cmd = 0.0f;
 extern volatile uint32_t sp_rx_tick_ms;
 extern uint32_t HAL_GetTick(void);
 volatile float dbg_vision_frame_age_ms = 0.0f;
+/* [1230] 自瞄开火准许(mode==2)的边沿记忆: 用于在上升沿调 ShootLatencyKick() 测打弹延迟.
+ * 离开自瞄档(左开关非[中])时也会清 0 (见 RobotCMDTask 非视觉兜底块), 再进自瞄可重新触发. */
+static uint8_t vision_fire_last = 0;
+/* [1230] 自瞄"单发命令"保持结束时刻(ms): 上升沿后在这之前保持 LOAD_1_BULLET(固定 60° 单发轨迹),
+ *   之后若 mode==2 仍持续 → 转 LOAD_BURSTFIRE 连发 8 发/s. */
+static float vision_single_end_ms = 0.0f;
+/* [1230] 键鼠左键开火上升沿记忆 (ShootLatencyKick 用), 离开键鼠档时清 0 */
+static uint8_t mouse_fire_last = 0;
 // VarScope 实测接收频率桥接: 上位机→云台 SP 帧的实际到达频率 / 帧间隔 / 最坏间隔
 //  sp_rx_freq_hz     1s 窗口平均频率(Hz), 直接读这个就是"实际下发频率"
 //  sp_rx_dt_ms       相邻有效帧间隔(ms), 抖动/粘帧观察
@@ -60,7 +68,7 @@ volatile uint32_t dbg_vision_rx_frame_cnt = 0;
 // VarScope 观测变量: 视觉SP下发 yaw 速度前馈(deg/s, 已按 VISION_YAW_SIGN 取反) / 加速度前馈(rad/s^2, 已取反)
 volatile float dbg_vision_yaw_vel = 0.0f;
 volatile float dbg_vision_yaw_acc = 0.0f;
-// VarScope 观测变量: 视觉SP下发 pitch 速度前馈(rad/s, 已按 VISION_PITCH_SIGN 变换, 当前 sign=+1)/ 加速度前馈(rad/s^2, 同)
+// VarScope 观测变量: 视觉SP下发 pitch 速度前馈(rad/s, 已按 VISION_PITCH_SIGN 变换, 当前 sign=−1)/ 加速度前馈(rad/s^2, 同)
 //   单位保持 rad 域(与云台速度环反馈 IMU Gyro 同域), 与 yaw 的 deg/s 不同, 不做 rad->deg 转换
 volatile float dbg_vision_pitch_vel = 0.0f;
 volatile float dbg_vision_pitch_acc = 0.0f;
@@ -196,7 +204,9 @@ void RobotCMDInit()
     CANComm_Init_Config_s comm_conf = {
         .can_config = {
             .can_handle = &hcan1,
-            .tx_id = 0x312,
+            /* [1228] 0x312 → 0x100: 底盘控制指令改到 0x1xx (ID 小于 0x200 的电机帧) → CAN 仲裁优先,
+             * 不再被 4 个 M3508 的 1kHz 反馈挤掉 (需底盘板同步改 rx_id) */
+            .tx_id = 0x100,
             .rx_id = 0x311,
         },
         .recv_data_len = sizeof(Chassis_Upload_Data_s),
@@ -239,7 +249,7 @@ static void CalcOffsetAngle()
  *
  */
 #if REMOTE_CONTROL_USE_SBUS
-#define CHASSIS_RC_MAX_SPEED 500.0f /* 满杆底盘速度 mm/s */
+#define CHASSIS_RC_MAX_SPEED 1000.0f /* 满杆底盘速度 mm/s */
 static const struct
 {
     float yaw_direction, pitch_direction;
@@ -440,14 +450,20 @@ static void MouseKeySet()
     keyboard_shoot_last_key_count = key_count;
 
     keyboard_shoot_fire_active = 0;
+    /* [1230] 打弹延迟测量: 左键开火上升沿 → ShootLatencyKick() (原来只有遥控器拨轮单发会 Kick;
+     *   mouse_fire_last 是文件级 static, 见文件顶部) */
     if (!keyboard_shoot_allowed)
     {
+        mouse_fire_last = 0;
         shoot_cmd_send.shoot_mode = SHOOT_OFF;
         shoot_cmd_send.friction_mode = FRICTION_OFF;
         shoot_cmd_send.load_mode = LOAD_STOP;
     }
     else if (rc_data[TEMP].mouse.press_l)
     {
+        if (!mouse_fire_last)
+            ShootLatencyKick(); /* 左键按下(开火)上升沿: 开始测这一发的延迟 */
+        mouse_fire_last = 1;
         // The left mouse button reuses the friction-wheel start action and adds feeding.
         shoot_cmd_send.shoot_mode = SHOOT_ON;
         shoot_cmd_send.friction_mode = FRICTION_ON;
@@ -457,6 +473,7 @@ static void MouseKeySet()
     }
     else
     {
+        mouse_fire_last = 0;
         // F controls pre-spin; feeding is only enabled by the left mouse button.
         shoot_cmd_send.shoot_mode = shoot_cmd_send.friction_mode == FRICTION_ON
                                          ? SHOOT_ON
@@ -484,10 +501,27 @@ static void VisionAimSet(void)
     // VarScope 帧龄观测: 距上一帧有效视觉帧的毫秒数(HAL_GetTick - 帧到达时刻)
     dbg_vision_frame_age_ms = (float)(HAL_GetTick() - sp_rx_tick_ms);
 
+    /* [1230] 打弹延迟测量: 自瞄开火准许(mode==2)上升沿 → ShootLatencyKick().
+     *   原来只有遥控器拨轮单发会 Kick → 自瞄(现在的主发弹路径)一直测不到, dbg_lat_ms 停在旧值.
+     *   视觉离线 / mode==0 / mode==1 时清边沿, 下次再给 mode==2 重新 Kick 一次.
+     *   (vision_fire_last 是文件级 static, 见文件顶部) */
+
+    /* [1228] 自瞄档一进来就预热摩擦轮: 只要左开关在[中](自瞄档), 不管上位机 mode 是几、
+     *   视觉是否在线, 摩擦轮都按 30m/s 档(SMALL_AMU_30)预转; 上位机一给开火准许(mode==2)
+     *   就直接拨弹(LOAD_BURSTFIRE), 不用再等摩擦轮从 0 加速.
+     *   发弹(拨盘 LOAD_*)仍只听上位机 mode: 只有 mode==2 才拨弹, 其余情况 LOAD_STOP. */
+    shoot_cmd_send.shoot_mode = SHOOT_ON;
+    shoot_cmd_send.friction_mode = FRICTION_ON;
+    shoot_cmd_send.bullet_speed = SMALL_AMU_30;
+    shoot_cmd_send.load_mode = LOAD_STOP; /* 默认不拨弹; 下面 mode==2 才改成 LOAD_BURSTFIRE */
+
+    /* [1231] 自瞄档 SwD(CH10) 下: 拨盘预转 210° — 放在最前面: 视觉离线 / mode==0 的提前 return 也要生效
+     *   (原来只在函数末尾判断 → 视觉没在线时走不到 → "不转"). 正常路径末尾还会再覆盖一次. */
+    if (switch_is_down(rc_data[TEMP].rc.switch_spin))
+        shoot_cmd_send.load_mode = LOAD_PRETURN;
+
     // 掉帧/从未收到有效帧/视觉离线(Daemon 25ms 未喂狗)时云台保持上一周期目标, 掉帧不导致跳变;
-    // 射击侧: 立即停止拨弹(load_mode=LOAD_STOP), 杜绝旧连发指令残留导致无差别出弹;
-    // 摩擦轮保留当前状态(开火中掉线则继续预转, 不发射弹丸, 视觉重连后可立即出弹;
-    // 若本就未开火则维持关闭), 兼顾安全与响应速度.
+    // 摩擦轮继续预热(见上), 拨弹停(LOAD_STOP) —— 自瞄档里发弹只听上位机.
     if (rx_sp == NULL || !SPProtocolIsOnline())
     {
         // 非视觉分支: 清零速度/加速度前馈防残留注入
@@ -499,11 +533,11 @@ static void VisionAimSet(void)
         gimbal_cmd_send.pitch_acc = 0.0f;
         dbg_vision_pitch_vel = 0.0f;
         dbg_vision_pitch_acc = 0.0f;
-        shoot_cmd_send.load_mode = LOAD_STOP;
+        vision_fire_last = 0; /* 离线: 清开火边沿, 重连后 mode==2 可重新 Kick 测延迟 */
         return;
     }
 
-    // mode==0(视觉不控制): 云台保持上一周期目标, 射击侧不动(保持当前状态)
+    // mode==0(视觉不控制云台): 云台保持上一周期目标; 发弹侧只停拨弹(LOAD_STOP), 摩擦轮仍预热
     if (rx_sp->mode == 0)
     {
         // 非视觉分支: 清零速度/加速度前馈防残留注入
@@ -515,18 +549,25 @@ static void VisionAimSet(void)
         gimbal_cmd_send.pitch_acc = 0.0f;
         dbg_vision_pitch_vel = 0.0f;
         dbg_vision_pitch_acc = 0.0f;
+        vision_fire_last = 0; /* mode==0 不控制: 清开火边沿 */
         return;
     }
 
     // mode==1(控制云台不开火) / mode==2(控制云台且开火): 云台均跟随视觉目标.
     // 开火完全由上位机(视觉端) mode 决定, 不再由遥控器拨轮触发:
-    //   mode==1: 云台跟随 + 显式停射击(摩擦轮/拨弹全关);
-    //   mode==2: 云台跟随 + 开火(摩擦轮预转 + 拨弹连发, 射频 8 发/s);
+    //   mode==1: 云台跟随, 不拨弹(摩擦轮仍预热);
+    //   mode==2: 云台跟随 + 开火准许 → 直接拨弹连发(射频 8 发/s, 摩擦轮已预热);
     //   拨轮 dial 不再参与本分支(开火权移交上位机), 急停仍由 EmergencyHandler 保留.
     // yaw方向符号只在消费口取反(陀螺仪yaw坐标与视觉坐标系相反)
     // pitch方向符号: 按实测改为不取反, 与 yaw 反号(视觉下发 pitch 与云台本地 pitch 同向)
-    static const float VISION_YAW_SIGN = -1.0f;
-    static const float VISION_PITCH_SIGN = 1.0f;
+    /* 2026-12-27: 与上位机约定核对 —— 上位机 yaw 就是"上电 0、绝对、±180"的同一套坐标
+     * (它的 yaw 由我们上报的 q / tx.yaw 得到) → 目标角直接用, 不再取反 (原 −1)。
+     * 若确认上位机 yaw 与上报反号, 再改回 −1。 */
+    static const float VISION_YAW_SIGN = 1.0f;
+    /* 2026-12-28: 上位机反馈 —— 它发给下位机的 pitch(角度/角速度/角加速度) 是【向上为正】，
+     * 和云台内部 IMU Pitch 域正好反号 → 消费口取反 (−1)。三个量下面都乘这个宏，一起变号。
+     * 注意: 若上位机那边的"向上为正"其实与云台 IMU Pitch 同向(即之前 +1 才对), 改回 +1。 */
+    static const float VISION_PITCH_SIGN = -1.0f;
 
     // yaw: 绝对目标(rad -> deg)直接下发, 由底盘板执行; 视觉已含当前姿态融合, 不再叠 INS
     gimbal_cmd_send.yaw = VISION_YAW_SIGN * rx_sp->yaw * RAD_2_DEGREE;
@@ -539,7 +580,7 @@ static void VisionAimSet(void)
     dbg_vision_yaw_vel = gimbal_cmd_send.yaw_vel; // deg/s(已取反)
     dbg_vision_yaw_acc = gimbal_cmd_send.yaw_acc; // rad/s^2(已取反)
     // pitch: 绝对目标(rad -> deg)直接下发, 送云台角度环闭环; 不再叠 INS.Pitch
-    //        软件限幅由云台 app(gyro_fdb PITCH)统一处理; 方向按 VISION_PITCH_SIGN(当前 +1, 不取反)
+    //        软件限幅由云台 app(gyro_fdb PITCH)统一处理; 方向按 VISION_PITCH_SIGN(当前 −1: 上位机向上为正, 内部取反)
     gimbal_cmd_send.pitch = VISION_PITCH_SIGN * rx_sp->pitch * RAD_2_DEGREE;
     // pitch 速度前馈: 视觉下发(rad/s) 原样透传, 不乘 RAD_2_DEGREE.
     //   原因: 该前馈在云台板本地注入 pitch 速度环(SPEED_FEEDFORWARD), 而云台速度环反馈是
@@ -557,23 +598,40 @@ static void VisionAimSet(void)
     dbg_vision_pitch = rx_sp->pitch;                                                       // VarScope: 视觉SP下发pitch原始值(rad)
     dbg_vision_pitch_cmd = VISION_PITCH_SIGN * rx_sp->pitch * RAD_2_DEGREE;                // VarScope: 视觉SP下发pitch命令(deg)
 
-    // 开火与否由上机位 mode 决定:
+    // 开火准许只看上位机 mode: mode==2 → 出弹; 否则(1)只云台跟随不拨弹.
+    // (摩擦轮在前面已经预热成 30m/s 档, 这里不用再动 friction_mode/shoot_mode/bullet_speed)
+    /* [1230] 自瞄"单发命令" = mode==2 的上升沿 → 走 LOAD_1_BULLET 单发轨迹 (固定 60° 梯形, 200°/s).
+     *   原来 mode==2 一律 LOAD_BURSTFIRE 速度模式(480°/s): 拨盘停在哪、离下一槽多远每次都不同
+     *   → 触发→过弹 的行程在 0~60° 里随机 → 单发延迟抖动大 (可差 ~125ms 甚至更多).
+     *   改成跟遥控单发同一条轨迹: 从静止(小定心)走固定 60° → 每发延迟一致.
+     *   若 mode==2 一直持续(开火准许保持): 单发走完(保持 700ms, 同遥控单发)后 → LOAD_BURSTFIRE 连发 8 发/s. */
     if (rx_sp->mode == 2)
     {
-        // 视觉端已判定可开火(tracking 且 plan.fire): 摩擦轮预转 + 拨弹连发
-        shoot_cmd_send.shoot_mode = SHOOT_ON;
-        shoot_cmd_send.friction_mode = FRICTION_ON;
-        shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
+        float now_ms = DWT_GetTimeline_ms();
+        if (!vision_fire_last)
+        {
+            /* [1230] 开火准许上升沿: 测"开火准许→第一发过弹"延迟.
+             *   参考时刻用 SP 帧【到达】时刻 (扣掉 dbg_vision_frame_age_ms, 0~5ms 的 200Hz 轮询量化) → 少一层抖动. */
+            ShootLatencyKickFrom(dbg_vision_frame_age_ms);
+            vision_single_end_ms = now_ms + 700.0f; /* 单发保持时间 (同遥控单发 SHOOT_SINGLE_HOLD_MS) */
+        }
+        vision_fire_last = 1;
+        if (now_ms < vision_single_end_ms)
+            shoot_cmd_send.load_mode = LOAD_1_BULLET; /* 单发: 固定 60° 梯形轨迹 → 延迟稳定 */
+        else
+            shoot_cmd_send.load_mode = LOAD_BURSTFIRE; /* 持续开火准许 → 连发 8/s */
         shoot_cmd_send.shoot_rate = 8;
-        shoot_cmd_send.bullet_speed = SMALL_AMU_30; // 自瞄固定 18m/s 弹速档(摩擦轮 FRICTION_SPEED_REF_18 = 20000 deg/s)
     }
     else
     {
-        // mode==1: 云台跟随但显式停射击, 杜绝旧指令残留连发
-        shoot_cmd_send.shoot_mode = SHOOT_OFF;
-        shoot_cmd_send.friction_mode = FRICTION_OFF;
+        vision_fire_last = 0;
         shoot_cmd_send.load_mode = LOAD_STOP;
     }
+
+    /* [1231] 自瞄档 SwD(CH10) 下: 拨盘预转 210° (一次: 走固定角度梯形 ~1.06s 后停住;
+     *   松开→回正常发弹逻辑; 再拨一次再转 210°). 优先级最高(盖过上面的单发/连发). */
+    if (switch_is_down(rc_data[TEMP].rc.switch_spin))
+        shoot_cmd_send.load_mode = LOAD_PRETURN;
 }
 
 /**
@@ -587,6 +645,8 @@ static void VisionAimSet(void)
  * 使能(SwB 上)时生效: 只认负向 vr6 < -200 → 小陀螺, 幅值→转速 (满偏 -660 → -200°/s)。
  * 在三个模式函数之后、EmergencyHandler 之前调用: SwB 下 / 急停时 EmergencyHandler 会再覆盖成 ZERO_FORCE。 */
 #define VR6_SPIN_THRESHOLD 200.0f
+/* [1230] 改 3 rad/s(171.887°/s) 后按用户要求恢复先前的 200°/s (=3.49 rad/s);
+ *   wz(deg/s) = vr6/660 * ROTATE_WZ_MAX  (vr6=-200 → 60.6°/s; -660 → 200°/s) */
 #define ROTATE_WZ_MAX      200.0f   /* 400 -> 200: 小陀螺转速降一半 */
 static void SpinFromVr6(void)
 {
@@ -684,6 +744,8 @@ void RobotCMDTask()
     {
         gimbal_cmd_send.pitch_vel = 0.0f;
         gimbal_cmd_send.pitch_acc = 0.0f;
+        vision_fire_last = 0; /* [1230] 离开自瞄档: 清开火边沿, 再回自瞄(仍 mode==2)可重新 Kick 测延迟 */
+        mouse_fire_last = 0;  /* [1230] 离开键鼠档: 清左键边沿 */
     }
 
 #if YAW_STEP_TEST_ENABLE
@@ -721,15 +783,23 @@ void RobotCMDTask()
 #ifdef GIMBAL_BOARD
     CANCommSend(cmd_can_comm, (void *)&chassis_cmd_send);
 
-    // 遥控原始值转发: 串口回调持续刷新 rc_data[TEMP].rc.*, 每周期打包经 0x352 发底盘板供 dbg_rc_* 观测
-    rc_trans_send.rocker_l_ = rc_data[TEMP].rc.rocker_l_;
-    rc_trans_send.rocker_l1 = rc_data[TEMP].rc.rocker_l1;
-    rc_trans_send.rocker_r_ = rc_data[TEMP].rc.rocker_r_;
-    rc_trans_send.rocker_r1 = rc_data[TEMP].rc.rocker_r1;
-    rc_trans_send.dial      = rc_data[TEMP].rc.dial;
-    rc_trans_send.switch_left  = rc_data[TEMP].rc.switch_left;
-    rc_trans_send.switch_right = rc_data[TEMP].rc.switch_right;
-    RcTransSend();
+    // 遥控原始值转发: 串口回调持续刷新 rc_data[TEMP].rc.*, 经 0x352 发底盘板供 dbg_rc_* 观测
+    /* [1228] 纯诊断转发(2 分片) 200Hz→50Hz: 给 CAN1 省 300 帧/s (不影响控制) */
+    {
+        static uint8_t rc_tx_div;
+        if (++rc_tx_div >= 4)
+        {
+            rc_tx_div = 0;
+            rc_trans_send.rocker_l_ = rc_data[TEMP].rc.rocker_l_;
+            rc_trans_send.rocker_l1 = rc_data[TEMP].rc.rocker_l1;
+            rc_trans_send.rocker_r_ = rc_data[TEMP].rc.rocker_r_;
+            rc_trans_send.rocker_r1 = rc_data[TEMP].rc.rocker_r1;
+            rc_trans_send.dial      = rc_data[TEMP].rc.dial;
+            rc_trans_send.switch_left  = rc_data[TEMP].rc.switch_left;
+            rc_trans_send.switch_right = rc_data[TEMP].rc.switch_right;
+            RcTransSend();
+        }
+    }
 #endif // GIMBAL_BOARD
     PubPushMessage(shoot_cmd_pub, (void *)&shoot_cmd_send);
     PubPushMessage(gimbal_cmd_pub, (void *)&gimbal_cmd_send);

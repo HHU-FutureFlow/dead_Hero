@@ -39,6 +39,10 @@ typedef struct
     uint8_t recv_state;   // 接收状态,
     uint8_t cur_recv_len; // 当前已经接收到的数据长度(包括帧头帧尾datalen和校验和)
     uint8_t update_flag;  // 数据更新标志位,当接收到新数据时,会将此标志位置1,调用CANCommGet()后会将此标志位置0
+    /* [1228] 发送断点续发状态: 某分片 CANTransmit 失败(发送邮箱满)时, 记下已发字节数, 下一拍接着发;
+     * 原实现忽略返回值 → 丢一个分片, 整帧作废, 对端还要等 CRC 失败才复位 (总线忙时反复丢帧) */
+    uint8_t tx_active;    // 1 = 有一帧还没发完(等续发)
+    uint8_t tx_pos;       // 已成功发出的字节数
 
     DaemonInstance* comm_daemon;
 } CANCommInstance;

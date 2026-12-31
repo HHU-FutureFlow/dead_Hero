@@ -14,17 +14,30 @@ static attitude_t *gimba_IMU_data;
 static DM4310MotorInstance *pitch_motor;
 
 static PIDInstance pitch_angle_pid, pitch_speed_pid;
-/* pitch: 18/1.8 + 3.0 试过也抖 -> 回退到加硬前的 14/1.5 + 2.2 */
+/* 2026-12-27 (yp.csv 调参):
+ *   - 静差大 (|e| 到 3.5°) 的根因 = 重力前馈只有常数 −0.5 (只在 θ≈−6° 准) → 改成角度函数 (见下)
+ *   - 积分慢 (Ki 1.5 → 残差几十秒才收敛) → Ki 1.5→4.0
+ *   - 小幅加硬: Kp 14→16, 速度环 2.2→2.5 (上次 22/2.0+4.0 抖过, 这次只动一点) */
 static PID_Init_Config_s pitch_angle_cfg = {
-    .Kp = 14.0f, .Ki = 1.5f, .Kd = 0,
+    .Kp = 16.0f, .Ki = 4.0f, .Kd = 0,
     .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-    .IntegralLimit = 0.8f, .MaxOut = 2.5f,
+    .IntegralLimit = 1.0f, .MaxOut = 2.5f,
 };
 static PID_Init_Config_s pitch_speed_cfg = {
-    .Kp = 2.2f, .Ki = 0, .Kd = 0,
+    .Kp = 2.5f, .Ki = 0, .Kd = 0,
     .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
     .IntegralLimit = 0.0f, .MaxOut = 4.0f,
 };
+
+/* ==== pitch 重力前馈 (2026-12-27): 由 yp.csv 稳态数据拟合 ====
+ * 稳态时 力矩指令 = 2.2×(14·e_rad + Iout) − 0.5 = 所需重力力矩 τ_g(θ)
+ * 取 11 个稳态平台点 (θ −26°..+12°, |e| 0~3.5°) 拟合:
+ *   τ_g(θ) ≈ C0 + A·cos(θ) + B·sin(θ)   [N·m, 与 torque 指令同号; θ = IMU Pitch, rad]
+ * 旧值: 常数 −0.5 (只在 θ≈−6° 附近准 → 其它角度静差 1~3.5°)
+ * 本式在 θ=−5.9° 给 −0.53 (≈旧值), +12° 给 −2.6, −20° 给 +0.4, −26° 给 +0.9 */
+#define PITCH_GRAV_C0   (-10.356f)
+#define PITCH_GRAV_A    (9.247f)
+#define PITCH_GRAV_B    (-6.108f)
 
 /* pitch 速度观测 (VarScope 直读), 单位 °/s */
 volatile float pitch_speed_target_dps; /* 角度环输出 = 速度环给定, °/s */
@@ -139,8 +152,9 @@ void GimbalInit(void)
         .can_config =
         {
             .can_handle = &hcan1, 
-            .tx_id = 0x350, 
-            .rx_id = 0x351
+            /* [1228] 0x350/0x351 → 0x101/0x102: 板间报文改到 0x1xx, CAN 仲裁优先于 0x200 电机帧 (两板同步改) */
+            .tx_id = 0x101, 
+            .rx_id = 0x102
         },
         .recv_data_len = sizeof(Yaw_Upload_Data_s),
         .send_data_len = sizeof(Yaw_Ctrl_Cmd_s),
@@ -209,7 +223,11 @@ void GimbalTask(void)
         float speed_ref = PIDCalculate(&pitch_angle_pid, pitch_measure, pitch_ref);
         pitch_speed_target_dps = speed_ref * RAD_2_DEGREE;
         float torque_pid = PIDCalculate(&pitch_speed_pid, -gimba_IMU_data->Gyro[0], speed_ref); /* 陀螺符号与编码器方向相反, 取负做阻尼 */
-        float torque = 1.0 * torque_pid - 0.5; /* + 重力前馈 ,方向反了就改成负的，2.0是力矩*/
+        /* 重力前馈: 按 pitch 角 (IMU Pitch) 的拟合式, 代替原来的常数 −0.5 */
+        float pitch_rad_ff = gimba_IMU_data->Pitch * DEGREE_2_RAD;
+        float gravity_ff = PITCH_GRAV_C0 + PITCH_GRAV_A * cosf(pitch_rad_ff) +
+                           PITCH_GRAV_B * sinf(pitch_rad_ff);
+        float torque = 1.0f * torque_pid + gravity_ff; /* 重力前馈(角度拟合) */
         pitch_torque_nm = torque;
         if (isfinite(torque))
             DM4310MotorSetTorque(pitch_motor, torque);

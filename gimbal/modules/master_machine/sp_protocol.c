@@ -21,21 +21,19 @@
 #include "ins_task.h"
 
 /* ==================== 反馈上报方向符号 ==================== */
-/* yaw: 视觉坐标系与云台 yaw 同向, 上报保持原值不翻转(实车已验证 yaw 正常, 勿动) */
+/* 2026-12-27: 按上位机约定核对/统一 ——
+ *   · yaw: 上电时 yaw=0, 绝对角, 范围 (−180, 180]
+ *   · pitch: 向上为正, 以 IMU 重力取的绝对 0 位
+ * 下位机 INS 本身: InitQuaternion 把上电 yaw 置 0 (Yaw 保持 0), Pitch/Roll 由重力对齐;
+ * INS.Pitch 向上为正 (已用重力力矩方向核对: 抬头→重力把 pitch 往负方向拉). */
+/* yaw: 视觉坐标系与云台 yaw 同向, 上报保持原值不翻转 */
 #define SP_FB_YAW_SIGN (1.0f)
-/* pitch: 按实测需要翻转 */
-#define SP_FB_PITCH_SIGN (-1.0f)
-/* pitch 角速度单独一个符号: 轴与"云台 pitch"对齐后, 方向应直接与本地 pitch 速度环同源
- * (本地 other_speed_feedback_ptr = Gyro[0], 见 gimbal.c:209), 故默认同向 +1 */
+/* pitch: 向上为正 → INS.Pitch 直接用 (原 −1 = 反号, 改成 +1) */
+#define SP_FB_PITCH_SIGN (1.0f)
+/* pitch 角速度: 与本地 pitch 速度环同源(Gyro[0]), 同向 +1 */
 #define SP_FB_PITCH_VEL_SIGN (1.0f)
-/* 四元数与 pitch 上报方向对齐:
- * 视觉侧姿态角不是取 tx.yaw/tx.pitch, 而是由 q 重建旋转矩阵后取
- *   gimbal_yaw   = atan2(R(1,0), R(0,0))
- *   gimbal_pitch = atan2(-R(2,0), hypot(R(0,0), R(1,0)))
- * 因此把 q_rel 的 x、y 分量取负(w 与 z 不变): 该变换下 R(0,0)、R(1,0) 不变(yaw 保持原样),
- * 而 R(2,0) 取反(视觉 pitch 反号), 与 tx.pitch = SP_FB_PITCH_SIGN * rel_pitch 保持一致。
- * 置 0 则恢复 q_rel 原样直传(此前视觉 pitch 反向漂的状态) */
-#define SP_FB_QUAT_PITCH_FLIP (1)
+/* 四元数不再为 pitch 取反 (原 1 = 把 q 的 x/y 取负; 现上位机 pitch 向上为正 → 0 = 原样) */
+#define SP_FB_QUAT_PITCH_FLIP (0)
 
 /* ============================ CRC16(与视觉端一致) ============================ */
 /* CRC16/MODBUS 查表法: init=0xffff, 字节流小端存放, 计算范围不含 crc16 字段 */
@@ -102,38 +100,17 @@ void SPProtocolSend(void)
     tx.head[1] = 'P';
     tx.mode = sp_send_mode;
 
-    /* 四元数零位锚定: 上传相对上电零位的 q_rel = q0^-1 * q,
-     * 消除上电初始姿态固定偏角(INS 初始 Yaw=0, 但 Pitch/Roll 由重力对齐可能非零).
-     * 仅修正上传数据, 不影响电机控制闭环(gimbal.c 仍用 INS.q 绝对姿态) */
-    {
-        float q0[4];
-        float q0i[4];
-        float q_rel[4];
-        for (uint8_t i = 0; i < 4; ++i)
-            q0[i] = dbg_ins_zero_q[i];
-        q0i[0] = q0[0]; q0i[1] = -q0[1]; q0i[2] = -q0[2]; q0i[3] = -q0[3];
-        q_rel[0] = q0i[0] * INS.q[0] - q0i[1] * INS.q[1] - q0i[2] * INS.q[2] - q0i[3] * INS.q[3];
-        q_rel[1] = q0i[0] * INS.q[1] + q0i[1] * INS.q[0] + q0i[2] * INS.q[3] - q0i[3] * INS.q[2];
-        q_rel[2] = q0i[0] * INS.q[2] - q0i[1] * INS.q[3] + q0i[2] * INS.q[0] + q0i[3] * INS.q[1];
-        q_rel[3] = q0i[0] * INS.q[3] + q0i[1] * INS.q[2] - q0i[2] * INS.q[1] + q0i[3] * INS.q[0];
-        tx.q[0] = q_rel[0];
-#if SP_FB_QUAT_PITCH_FLIP
-        /* 视觉 pitch 反号、yaw 保持: 仅 x/y 分量取负(见文件头 SP_FB_QUAT_PITCH_FLIP 说明) */
-        tx.q[1] = -q_rel[1];
-        tx.q[2] = -q_rel[2];
-#else
-        tx.q[1] = q_rel[1];
-        tx.q[2] = q_rel[2];
-#endif
-        tx.q[3] = q_rel[3];
+    /* 2026-12-27: 按上位机约定统一 —— 上报【绝对】姿态 (不再 q_rel 相对上电锚定):
+     *   · yaw  : InitQuaternion 已把上电 yaw 置 0 → INS.Yaw 即"上电为 0 的绝对 yaw", ±180
+     *   · pitch: INS.Pitch 是重力对齐的绝对俯仰, 向上为正
+     * (原来发 q_rel = q0^-1·q: pitch 变成相对上电姿态; 且还取反号 → 对不上上位机) */
+    tx.q[0] = INS.q[0];
+    tx.q[1] = INS.q[1];
+    tx.q[2] = INS.q[2];
+    tx.q[3] = INS.q[3];
 
-        /* 欧拉角与 q_rel 保持一致(从相对四元数解算, 度→弧度);
-         * 角速度仍取已扣除零偏的 INS.Gyro(驱动层 BMI088_Read 已减 GyroOffset) */
-        float rel_yaw, rel_pitch, rel_roll;
-        QuaternionToEularAngle(q_rel, &rel_yaw, &rel_pitch, &rel_roll);
-        tx.yaw = SP_FB_YAW_SIGN * rel_yaw * 0.01745329252f;
-        tx.pitch = SP_FB_PITCH_SIGN * rel_pitch * 0.01745329252f;
-    }
+    tx.yaw = SP_FB_YAW_SIGN * INS.Yaw * 0.01745329252f;
+    tx.pitch = SP_FB_PITCH_SIGN * INS.Pitch * 0.01745329252f;
     tx.yaw_vel = SP_FB_YAW_SIGN * INS.Gyro[2];
     /* pitch 角速度: 与本地 pitch 速度环同轴同源(Gyro[0]), 原实现取 Gyro[1] 是取错了轴 */
     tx.pitch_vel = SP_FB_PITCH_VEL_SIGN * INS.Gyro[0];

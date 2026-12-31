@@ -43,17 +43,21 @@ static Yaw_Ctrl_Cmd_s yaw_cmd_recv;
 static Yaw_Upload_Data_s yaw_feedback_send;
 
 static PIDInstance yaw_angle_pid, yaw_speed_pid;
-/* yaw 刚度试过 22/2.0 + 4.0、20/1.8 + 3.4 都会抖 -> 回退到加硬前的 14/1.5 + 2.2 */
+/* yaw 刚度试过 22/2.0 + 4.0、20/1.8 + 3.4 都会抖 -> 回退到加硬前的 14/1.5 + 2.2
+ * 2026-12-27 (yp.csv 调参):
+ *   - 稳态残差 0.2~1.5° 衰减极慢 (Ki 1.5 → 积分时间常数 ~9s) → Ki 1.5→5.0, IntegralLimit 0.8→1.0
+ *   - 小幅加硬: Kp 14→16, 速度环 2.2→2.5 (没到上次会抖的 22/4.0)
+ *   - 机动时力矩顶到 torque_limit 1.5 → 提到 2.0 (见 GimbalInit) 让回正快一点 */
 static PID_Init_Config_s yaw_angle_cfg = {
-    .Kp = 14.0f,
-    .Ki = 1.5f,
+    .Kp = 16.0f,
+    .Ki = 5.0f,
     .Kd = 0,
     .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
-    .IntegralLimit = 0.8f,
+    .IntegralLimit = 1.0f,
     .MaxOut = 2.5f,
 };
 static PID_Init_Config_s yaw_speed_cfg = {
-    .Kp = 2.2f,
+    .Kp = 2.5f,
     .Ki = 0,
     .Kd = 0,
     .Improve = PID_Trapezoid_Intergral | PID_Integral_Limit | PID_Derivative_On_Measurement,
@@ -129,12 +133,13 @@ void GimbalInit(void)
 {
     DM4310Motor_Init_Config_s cfg = {//yaw轴
         .can_init_config = {.can_handle = &hcan2, .tx_id = 0x002, .rx_id = 0x012, .id_type = CAN_ID_STD},
-        .position_range = 12.5f, .velocity_range = 30.0f, .torque_range = 10.0f, .torque_limit = 1.5f,
+        .position_range = 12.5f, .velocity_range = 30.0f, .torque_range = 10.0f, .torque_limit = 2.0f, /* 2026-12-27: 1.5→2.0 (yp.csv: 机动时顶到 1.5 限幅) */
     };
     yaw_motor = DM4310MotorInit(&cfg);
 
     CANComm_Init_Config_s comm = {
-        .can_config = {.can_handle = &hcan1, .tx_id = 0x351, .rx_id = 0x350},
+        /* [1228] 0x350/0x351 → 0x101/0x102: 板间报文改到 0x1xx, CAN 仲裁优先于 0x200 电机帧 (两板同步改) */
+        .can_config = {.can_handle = &hcan1, .tx_id = 0x102, .rx_id = 0x101},
         .recv_data_len = sizeof(Yaw_Ctrl_Cmd_s),
         .send_data_len = sizeof(Yaw_Upload_Data_s),
         .daemon_count = 10,
@@ -205,7 +210,14 @@ void GimbalTask(void)
      * 位置反馈 = 云台板 IMU 累计航向角 YawTotalAngle(度, 0x350 发来), 目标 = yaw_target_deg(度, 同 IMU 域);
      * 速度反馈 = IMU yaw 陀螺(0x350, rad/s), 取负做阻尼。
      * 编码器 fb.position 不再进控制环, 只用于使能状态机/单圈角反馈。 */
-    float yaw_ref = yaw_cmd_recv.yaw_target_deg * DEGREE_2_RAD;
+    /* 2026-12-27: 目标角(视觉)是 ±180 的绝对角, 而 yaw_imu_deg = YawTotalAngle 是累计角
+     * (转过 180° 之后会 >180 或 <−180) → 先按最短路径把误差归一到 (−180,180],
+     * 目标取"当前 + 最短误差", 过 ±180 时不会绕 360° 的远路。 */
+    float yaw_err_deg = yaw_cmd_recv.yaw_target_deg - yaw_cmd_recv.yaw_imu_deg;
+    yaw_err_deg = fmodf(yaw_err_deg + 180.0f, 360.0f) - 180.0f;
+    if (yaw_err_deg <= -180.0f)
+        yaw_err_deg += 360.0f;
+    float yaw_ref = (yaw_cmd_recv.yaw_imu_deg + yaw_err_deg) * DEGREE_2_RAD;
     float yaw_meas = yaw_cmd_recv.yaw_imu_deg * DEGREE_2_RAD;
     float speed_ref = PIDCalculate(&yaw_angle_pid, yaw_meas, yaw_ref);
     yaw_speed_target_dps = speed_ref * RAD_2_DEGREE; /* 角度环输出 = 速度环给定, °/s */

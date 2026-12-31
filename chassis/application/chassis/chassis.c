@@ -48,6 +48,9 @@ volatile float chassis_debug_recv_vx;
 volatile float chassis_debug_recv_vy;
 volatile float chassis_debug_recv_offset_angle;
 volatile float chassis_debug_recv_wz;
+/* [1228] 板间控制帧(0x100) 在线标志 / 掉线累计计数(每次掉线拍的累加, 看是否在涨) */
+volatile uint8_t dbg_chassis_cmd_online;
+volatile uint32_t dbg_chassis_cmd_lost_cnt;
 volatile float chassis_debug_wz;
 volatile float chassis_debug_cos_theta;
 volatile float chassis_debug_sin_theta;
@@ -70,6 +73,14 @@ volatile float chassis_debug_ff_lf;
 volatile float chassis_debug_ff_rf;
 volatile float chassis_debug_ff_lb;
 volatile float chassis_debug_ff_rb;
+/* 小陀螺力控 (2026-12-28): VR6 小陀螺目标(°/s, 规划前) / 规划出的角加速度(°/s², 给 ForceResolve) */
+volatile float chassis_debug_rotate_wz;
+volatile float chassis_debug_spin_acc;
+/* ForceResolve 给的 4 轮转动惯量前馈 (counts) — 调试看 */
+volatile float chassis_debug_spin_ff_lf;
+volatile float chassis_debug_spin_ff_rf;
+volatile float chassis_debug_spin_ff_lb;
+volatile float chassis_debug_spin_ff_rb;
 
 /* ==== 直行纠偏 v2 (2026-12-26): "航向保持 + 阻尼" ====
  * 平移档(CHASSIS_NO_FOLLOW)时: 云台被 yaw 环定住 → offset 的变化就是底盘在偏航.
@@ -88,13 +99,19 @@ volatile float chassis_debug_ff_rb;
  *   (曾用 RAW_MAX=120°/s → 把正常信号全滤没了, wz 恒 0, 纠偏失效)
  * 若实测"越纠越转" → 把 YAW_CORR_SIGN 改 -1.0. */
 #define YAW_CORR_SIGN        (+1.0f)
-#define YAW_HOLD_KP          1.0f    /* 航向保持 P: wz(°/s) = KP × (offset−ref)(°) */
-#define YAW_HOLD_KD          1.0f    /* 阻尼 D: wz += KD × rate(°/s) */
-#define YAW_HOLD_E_MAX       8.0f    /* |e| 超这个 → 当作有意转向, 重新取基准 */
-#define YAW_CORR_RATE_MAX    8.0f    /* |rate| 超这个 → 当作在转云台, 不补 */
+/* [2026-12-28 第一版] 高速档 (CHASSIS_RC_MAX_SPEED=1980) 实测: 前进时 offset 0→−23°, yaw_rate 峰值 −31°/s;
+ * 原门限 RATE_MAX=8 → 每拍都被当"在转云台"重置(e=0), 纠偏最多只剩 CORR_MAX=4°/s → 等于没纠。
+ * 第一版改完测 500/1000/1500: 纠偏生效了, 但 1500 档仍有残余(前 峰9° 停−4~−5; vy<0 峰12° 停+7~+8),
+ * 峰值 err 12° / rate 24°/s / corr 16.5°/s → 是 P 太小(KP=1 → e≈corr 平衡)且门限余量不大.
+ * [2026-12-28 第二版] KP 1→2 (残余约减半), KD 0.25→0.4 (阻尼), CORR_MAX 20→30, 门限 30°/45° 留高速余量.
+ * (再往上到 1800~2000: 按实测比例 err 会到 ~16、rate ~32 → 30/45 的门限还兜得住) */
+#define YAW_HOLD_KP          2.0f    /* 航向保持 P: wz(°/s) = KP × (offset−ref)(°)  (1.0→2.0) */
+#define YAW_HOLD_KD          0.40f   /* 阻尼 D: wz += KD × rate(°/s)  (0.25→0.40) */
+#define YAW_HOLD_E_MAX       30.0f   /* |e| 超这个 → 当作有意转向, 重新取基准 (25→30) */
+#define YAW_CORR_RATE_MAX    45.0f   /* |rate| 超这个 → 当作在转云台, 不补 (35→45) */
 #define YAW_CORR_V_MIN       30.0f   /* |vx|+|vy| 超这个 (mm/s) 才补 */
 #define YAW_CORR_TAU         0.20f   /* 速率一阶低通时间常数 (s) */
-#define YAW_CORR_MAX         4.0f    /* 纠偏量限幅 ±°/s (防 12-26 24.9s 那种 -62°/s 尖刺) */
+#define YAW_CORR_MAX         30.0f   /* 纠偏量限幅 ±°/s (20→30) */
 #define YAW_CORR_DOFF_MAX    2.0f    /* 单拍 |Δoffset| 超这个 → 当脏数据丢弃该拍 */
 /* VarScope: offset 变化率估计(°/s) / 本拍加到 wz 的纠偏量(°/s) / 航向偏差(°) */
 volatile float chassis_debug_yaw_rate;
@@ -217,6 +234,7 @@ void ChassisInit()
 
     /* 力控底盘: 前馈模块初始化 (S 曲线设定值规划器; 惯性前馈开, 摩擦前馈待标定) */
     ChassisFeedforwardInit();
+    ChassisSpinPlanInit();  /* [1228] 小陀螺自转 S 曲线规划器 (ChassisSpinPlan/SpinAcc 用) */
 
     referee_data = UITaskInit(&huart6, &ui_data);
 
@@ -245,10 +263,13 @@ void ChassisInit()
         .can_config = {
             .can_handle = &hcan1,
             .tx_id = 0x311,
-            .rx_id = 0x312,
+            /* [1228] 0x312 → 0x100: 云台板发来的底盘控制指令 (两板同步改); 0x1xx 优先于 0x200 电机帧 */
+            .rx_id = 0x100,
         },
         .recv_data_len = sizeof(Chassis_Ctrl_Cmd_s),
         .send_data_len = sizeof(Chassis_Upload_Data_s),
+        /* [1228] 20×10ms = 200ms 没收到有效帧 → CANCommIsOnline=0 → ChassisTask 里做掉线停车保护 */
+        .daemon_count = 20,
     };
     chasiss_can_comm = CANCommInit(&comm_conf);
 #endif
@@ -355,6 +376,19 @@ void ChassisTask()
 #endif
 #ifdef CHASSIS_BOARD
     chassis_cmd_recv = *(Chassis_Ctrl_Cmd_s *)CANCommGet(chasiss_can_comm);
+
+    /* [1228] 底盘控制指令掉线保护: 云台板 0x100(原 0x312) 超过 200ms 没收到有效帧 → 用零指令停车,
+     * 不再拿最后一帧旧指令继续跑 (CANCommGet 永远返回最后一份好数据 → "踩杆没反应、车还在开").
+     * 看 dbg_chassis_cmd_online: =0 就是板间控制帧丢了; dbg_chassis_cmd_lost_cnt 累计丢的次数. */
+    dbg_chassis_cmd_online = CANCommIsOnline(chasiss_can_comm) ? 1u : 0u;
+    if (!dbg_chassis_cmd_online)
+    {
+        chassis_cmd_recv.vx = 0.0f;
+        chassis_cmd_recv.vy = 0.0f;
+        chassis_cmd_recv.wz = 0.0f;
+        chassis_cmd_recv.chassis_rotate_wz = 0.0f;
+        dbg_chassis_cmd_lost_cnt++;
+    }
 #endif
 
     chassis_debug_recv_vx = chassis_cmd_recv.vx;
@@ -395,6 +429,13 @@ void ChassisTask()
     default:
         break;
     }
+
+    /* [1228] 小陀螺力控: 对 wz 目标做二阶规划 (S 曲线: VMAX 600, AMAX 400°/s², JERK 2000°/s³)
+     * → 起停柔和; 规划后的角加速度给下面的 ChassisForceResolve 做转动惯量前馈。
+     * (与 Omni-main 的接法一致: 所有模式的 wz 都过 SpinPlan) */
+    chassis_debug_rotate_wz = chassis_cmd_recv.chassis_rotate_wz; /* VR6 原始目标 (规划前) */
+    chassis_cmd_recv.wz = ChassisSpinPlan(chassis_cmd_recv.wz);
+    chassis_debug_spin_acc = ChassisSpinAcc();
 
     // 底盘速度指令由非零跳变到零时, 边沿清零四轮速度环积分, 消除停车积分拖尾
     static uint8_t chassis_cmd_zero_last = 0;
@@ -504,6 +545,23 @@ void ChassisTask()
 #endif
     }
 
+    /* [1228] 小陀螺转动惯量前馈: Mz = J·α_z (α 来自 SpinPlan) → ForceResolve 分配到 4 轮电流,
+     * 叠到 chassis_ff_* (即电机 current_feedforward_ptr 指向的变量) 上。
+     * ax/ay 传 0: 平动惯性已由轮级 GAIN·a_ref 前馈覆盖; 这里只管自转那一项。
+     * ⚠ J 用 CHASSIS_ROT_INERTIA (0.45 占位, 待辨识); 与 Omni-main 的接法一致。 */
+    {
+        float wheel_current_ff[4];
+        ChassisForceResolve(0.0f, 0.0f, ChassisSpinAcc() * DEGREE_2_RAD, wheel_current_ff);
+        chassis_ff_lf += wheel_current_ff[0];
+        chassis_ff_rf += wheel_current_ff[1];
+        chassis_ff_lb += wheel_current_ff[2];
+        chassis_ff_rb += wheel_current_ff[3];
+        chassis_debug_spin_ff_lf = wheel_current_ff[0];
+        chassis_debug_spin_ff_rf = wheel_current_ff[1];
+        chassis_debug_spin_ff_lb = wheel_current_ff[2];
+        chassis_debug_spin_ff_rb = wheel_current_ff[3];
+    }
+
     target_lf = vt_lf;
     now_lf = MotorSpeedToOutputShaftSpeed(motor_lf->measure.speed_aps);
     LimitChassisOutput();
@@ -515,6 +573,14 @@ void ChassisTask()
     PubPushMessage(chassis_pub, (void *)&chassis_feedback_data);
 #endif
 #ifdef CHASSIS_BOARD
-    CANCommSend(chasiss_can_comm, (void *)&chassis_feedback_data);
+    /* [1228] 0x311 底盘反馈(rest_heat 等, 2 分片) 200Hz→100Hz: 给 CAN1 省 200 帧/s */
+    {
+        static uint8_t up_tx_div;
+        if (++up_tx_div >= 2)
+        {
+            up_tx_div = 0;
+            CANCommSend(chasiss_can_comm, (void *)&chassis_feedback_data);
+        }
+    }
 #endif
 }

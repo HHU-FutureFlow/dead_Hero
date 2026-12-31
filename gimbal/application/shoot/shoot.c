@@ -52,13 +52,17 @@ volatile float   dbg_lat_drop_l = 0.0f;          // 该次撞击的掉速幅度:
 volatile float   dbg_lat_drop_r = 0.0f;          // 该次撞击的掉速幅度: 右轮(转子度/秒)
 volatile uint8_t dbg_lat_n    = 0;               // 本次单发检测到几次【独立】过弹(已加不应期去抖)
 volatile float   dbg_lat_last = -1.0f;           // 最后一次过弹的时刻(ms) —— 用来判断"多弹"还是"一颗球抖多次"
+/* [1230] 每发间隔(台阶式, 每过一发就刷新一次): 上一次过弹(或触发)→本次过弹 的 ms.
+ *   第 1 发 = 触发→第1发 (跟 dbg_lat_ms 同值); 之后每发 = 上一发→这一发 (连续开火 8发/s 时应 ≈125ms).
+ *   连续开火打很多发时用它看"每一发", dbg_lat_ms 仍然只记"触发→第1发". */
+volatile float   dbg_lat_gap_ms = -1.0f;
 /* ---- [诊断] 延迟判据"卡在哪一条"的观测量 (1kHz, 只在 Kick 后的 1.5s 窗口内更新) ----
  *   dbg_lat_armed  : 1=正在观察窗口内 (打一发后若一直 0 -> 没走到 ShootLatencyKick)
- *   dbg_lat_sl_min : 窗口内左轮最小 |speed_aps| (判据要求 > LAT_MIN_SPEED=30000)
+ *   dbg_lat_sl_min : 窗口内左轮最小 |speed_aps| (判据要求 > LAT_MIN_SPEED)
  *   dbg_lat_sr_min : 窗口内右轮最小 |speed_aps|
  *   dbg_lat_dl_max : 窗口内左轮最大落差 dl = bl - sl (判据要求 > LAT_DROP_TH=1000)
  *   dbg_lat_dr_max : 窗口内右轮最大落差 dr = br - sr
- * 判读: armed 从未=1 -> 没 Kick; min < 30000 -> 卡 MIN_SPEED; max < 1000 -> 卡 DROP_TH */
+ * 判读: armed 从未=1 -> 没 Kick; min < LAT_MIN_SPEED -> 卡 MIN_SPEED; max < 1000 -> 卡 DROP_TH */
 volatile uint8_t dbg_lat_armed  = 0;
 volatile float   dbg_lat_sl_min = 0.0f;
 volatile float   dbg_lat_sr_min = 0.0f;
@@ -67,8 +71,20 @@ volatile float   dbg_lat_dr_max = 0.0f;
 /* ---- 拨盘(loader)遥测: 云台板从 0x313 收到(底盘 DM4340), 跟 dbg_lat_ms 对齐看"过弹时拨盘速度" ---- */
 volatile float   dbg_loader_angle   = 0.0f;      // 拨盘累计角度(转子度)
 volatile float   dbg_loader_speed   = 0.0f;      // 拨盘转速(转子°/s)
+/* [1231] 底盘拨盘状态镜像 (0x313 新增字段回传): 只接云台板就能看底盘的置零/故障/load_mode */
+volatile uint8_t dbg_dial_load_mode = 0;        // 底盘收到的 load_mode (0/2/4/5)
+volatile uint8_t dbg_dial_zero_state = 0;       // 自动置零状态机 (0=IDLE)
+volatile uint8_t dbg_dial_zero_cnt = 0;         // 自动置零次数 (uint8 低8位, 看增减)
+volatile uint8_t dbg_dial_fault_cnt = 0;        // dial_fault 次数 (uint8 低8位)
+volatile uint8_t dbg_dial_fault_reason = 0;     // 最近一次 fault 原因 (0无 1反馈超时 2回零验证失败 3电机故障)
+volatile uint8_t dbg_dial_dm_state = 0;         // DM4340 反馈 state (0 正常)
+volatile uint8_t dbg_dial_stall_cnt = 0;        // [1231] 底盘卡滞检测触发次数 (低 8 位, 看增减)
+volatile float   dbg_dial_speed_target_dps = 0.0f; // 拨盘目标转速 (拨盘侧 °/s)
 volatile float   dbg_lat_dial_speed = 0.0f;      // 过弹那一刻的拨盘转速(转子°/s) —— 入射速度的代理
 volatile float   dbg_lat_dial_angle = 0.0f;      // 过弹那一刻的拨盘累计角度(转子度)
+volatile float   dbg_lat_dial_angle0 = 0.0f;     // [2026-12-28] 触发(Kick)那一刻的拨盘累计角度
+                                                 //   → (dbg_lat_dial_angle - dbg_lat_dial_angle0) = 过弹前拨盘转了多少度
+                                                 //   (按这个判断延迟里"拨盘行程"占多少: ~60° 就是走满了一格)
 
 /* ---- [新增] 打弹时云台后仰幅度测?同样?1kHz 里采,?ShootLatencyDetect) ---- */
 /* 打弹瞬间弹丸反作用力会把枪口往上顶,云台 IMU ?Pitch 会出现一个快速偏?
@@ -231,6 +247,13 @@ static float   lat_evt_max   = 0.0f;    // 本段事件内的最大跌幅 (max(�
 static float   lat_evt_max_l = 0.0f;    // 本段事件内左轮的最大跌幅
 static float   lat_evt_max_r = 0.0f;    // 本段事件内右轮的最大跌幅
 static uint8_t lat_run_ok    = 0;       // [新增] 本段是否已确认通过
+static uint8_t lat_quiet_ok  = 0;       // [1231] 假过弹门控: Kick 后是否已"安静"过 (dl 小)
+static uint8_t lat_quiet_cnt = 0;       // [1231] 连续安静拍数
+/* [1230] 每发间隔测量用: lat_last_evt_t = 最近一次过弹相对 lat_t0 的时刻(ms);
+ *   lat_prev_evt_abs = 最近一次过弹(或触发)的绝对时刻(DWT ms) → gap = 本发绝对时刻 − 它.
+ *   同时把 1.5s 观察窗改成"最近一次过弹后再等 1.5s" → 连续开火时窗一直续, 不会 1.5s 后就停测. */
+static float   lat_last_evt_t = 0.0f;
+static float   lat_prev_evt_abs = 0.0f;
 
 /* 打弹后仰幅度测量(1kHz,与延迟测量共用同一个观察窗口和 lat_t0) */
 static float   pitch_p0      = 0.0f;    // 触发时刻的 Pitch(基准)
@@ -239,7 +262,12 @@ static float   last_hit_ms   = -1.0e9f; // 上次过弹的时刻(用于不应期
 
 /* [改] 删掉 LAT_LOOKBACK(3ms 回溯), 改用上面的 LAT_BASE_N 峰保滑窗 */
 #define LAT_DROP_TH      1000.0f    /* 两轮同时掉 >1000 转子度/秒 才算过弹(滑行只有几十) */
-#define LAT_MIN_SPEED    30000.0f   /* 只有摩擦轮在 30000 以上才检测,避免停机时误判 */
+/* [2026-12-28] 摩擦轮 30m/s 档目标 30000→28000 (FRICTION_SPEED_REF_30=28000):
+ * 原门槛 30000 永远不满足 (sl/sr 是掉速后的值, 只会更低) → 延迟永远收不到(dbg_lat_ms=-1, n=0);
+ * 降到 20000 (允许从 28000 掉到 20000 以内, 给过弹掉速留 8000 余量), 仍然远高于停转/滑行段.
+ * [1230] 固定 20000 只适配 30m/s 档: 18m/s 档目标正好 20000 (严格 > 不成立), 15m/s 档目标 5000 → 永远测不到.
+ * 改成当前摩擦轮目标转速(friction_target_speed_abs)的 70%: 30档→19600, 18档→14000, 15档→3500. */
+#define LAT_MIN_SPEED_FRAC 0.7f
 #define LAT_WINDOW_MS    1500.0f    /* 指令后只观察 1.5s */
 /* [新增] 不应期:一次过弹(球穿过摩擦轮约 2~5ms)会在轮速上留下多次瞬态,
  *        原来不加去抖会把【一颗球】计成 2~5 次。50ms 内只算一次。
@@ -250,12 +278,18 @@ static float   last_hit_ms   = -1.0e9f; // 上次过弹的时刻(用于不应期
  *        会把"人手移动"误当成后坐峰值。后坐的峰值一般在 100~300ms 内出现。 */
 #define PITCH_WINDOW_MS    500.0f
 
-/* 单发触发时调用一?robot_cmd.c 的拨轮上升沿) */
-void ShootLatencyKick(void)
+/* 单发触发时调用一?robot_cmd.c 的拨轮上升沿)
+ * [1230] ShootLatencyKickFrom(age_ms): 触发是"过了 age_ms 之前"发生的 → lat_t0 往回退 age_ms.
+ *   视觉单发: RobotCMDTask(200Hz) 才看到 mode==2, 而 SP 帧是之前某一刻到的 (dbg_vision_frame_age_ms, 0~5ms)
+ *   → 用帧到达时刻当 t0, 去掉这 0~5ms 的轮询量化抖动. 其它触发源 age_ms=0 (=ShootLatencyKick). */
+void ShootLatencyKickFrom(float age_ms)
 {
     int i;
-    lat_t0       = DWT_GetTimeline_ms();
-    dbg_lat_ms   = -1.0f;
+    lat_t0       = DWT_GetTimeline_ms() - age_ms;
+    /* [1230] 不再把 dbg_lat_ms 清成 -1: 上一发的测量值一直保持, 直到下一发量到新值才更新 → VarScope 上呈"台阶",
+     *   而不是每发一开始就掉回 -1 的锯齿. 本发还在测量中(还没出结果)时用 dbg_lat_armed=1 / dbg_lat_n==0 区分:
+     *   armed=1 且 n=0 = 新一发还没测到, 此时 dbg_lat_ms 仍是上一发的值; n>=1 = 本发已出结果(已更新).
+     *   (上电后还没测到过时仍为初始值 -1) */
     dbg_lat_drop = 0.0f;
     dbg_lat_drop_l = 0.0f;
     dbg_lat_drop_r = 0.0f;
@@ -263,8 +297,11 @@ void ShootLatencyKick(void)
     dbg_lat_last = -1.0f;
     dbg_lat_dial_speed = 0.0f;
     dbg_lat_dial_angle = 0.0f;
+    dbg_lat_dial_angle0 = shoot_feedback_data.loader_angle; /* 触发时刻的拨盘累计角(算行程用) */
     last_hit_ms  = -1.0e9f;   /* 清掉不应期,保证本发第一次过弹一定能被记到 */
     lat_armed    = 1;
+    lat_last_evt_t = 0.0f;        /* [1230] 观察窗基准: 还没过弹 → 窗从触发时刻起算 */
+    lat_prev_evt_abs = lat_t0;    /* [1230] 第 1 发的 gap 基准 = 触发时刻 */
 
     /* [诊断] 窗口内统计初值: 最小转速=当前值, 最大落差=0 */
     dbg_lat_armed  = 1;
@@ -294,6 +331,14 @@ void ShootLatencyKick(void)
     lat_evt_max_l = 0.0f;
     lat_evt_max_r = 0.0f;
     lat_run_ok   = 0;
+    lat_quiet_ok = 0;   /* [1231] 假过弹门控: Kick 后重新等"安静" */
+    lat_quiet_cnt = 0;
+}
+
+/* 兼容旧调用: age_ms=0 (遥控拨轮/键鼠左键的触发就是本拍) */
+void ShootLatencyKick(void)
+{
+    ShootLatencyKickFrom(0.0f);
 }
 
 /* 1kHz 调用(robot_task.h 的电机任务循? */
@@ -304,6 +349,8 @@ void ShootLatencyDetect(void)
     float bl = 0.0f, br = 0.0f;
     float dl, dr, t_ms;
     uint8_t i;
+    /* [1230] 当前档位下的"摩擦轮在转"门槛: 目标转速的 70% (30档≈19600 / 18档≈14000 / 15档≈3500) */
+    const float lat_min_speed = friction_target_speed_abs * LAT_MIN_SPEED_FRAC;
 
     /* --- 后仰幅度:Pitch 是连续量,不管有没有在观察都刷新,方便直接看波形 --- */
     if (imu_att)
@@ -350,6 +397,22 @@ void ShootLatencyDetect(void)
     if (dl > dbg_lat_dl_max) dbg_lat_dl_max = dl;
     if (dr > dbg_lat_dr_max) dbg_lat_dr_max = dr;
 
+    /* [1231] 假过弹门控: Kick 之后先等摩擦轮回到平稳 (dl 连续 3 拍 < 300) 才认过弹.
+     *   数据(ppppp): 10 条里 4 条是"拨盘还没动就判到过弹"(18/67/89/106 ms 的小值),
+     *   那是上一发的余波/轮速抖动, 不是新弹. */
+    if (!lat_quiet_ok)
+    {
+        if (dl < 300.0f && dr < 300.0f)
+        {
+            if (lat_quiet_cnt < 255) lat_quiet_cnt++;
+            if (lat_quiet_cnt >= 3U) lat_quiet_ok = 1;
+        }
+        else
+        {
+            lat_quiet_cnt = 0;
+        }
+    }
+
     /* [新增] 急停档不检测: 峰保基线对"正常降速"同样敏感, 若此时摩擦轮被关掉,
      * 40000 -> 0 的过程会被当成一次过弹. 急停时本来就该没有过弹. */
     if (shoot_cmd_recv.shoot_mode == SHOOT_OFF)
@@ -357,7 +420,7 @@ void ShootLatencyDetect(void)
         lat_pend_cnt = 0;
         lat_run_ok   = 0;
     }
-    else if (sl > LAT_MIN_SPEED && sr > LAT_MIN_SPEED && dl > LAT_DROP_TH && dr > LAT_DROP_TH)
+    else if (lat_quiet_ok && sl > lat_min_speed && sr > lat_min_speed && dl > LAT_DROP_TH && dr > LAT_DROP_TH)
     {
         /* 本段(连续满足)的起点. [改] 记起点而不是确认点, 否则每发白白多算 1ms */
         if (lat_pend_cnt == 0)
@@ -384,9 +447,16 @@ void ShootLatencyDetect(void)
             /* 不应期去抖:一颗球穿过摩擦轮会让轮速出现多次瞬态,50ms 内只算一次 */
             if (lat_pend_t0 - last_hit_ms >= LAT_REFRACTORY_MS || dbg_lat_n == 0)
             {
-                if (dbg_lat_n == 0) /* 只记第一次的时刻 */
+                if (dbg_lat_n == 0) /* 只记第一次的时刻: 触发→第1发 */
                     dbg_lat_ms = lat_pend_t0;
-                dbg_lat_n++;
+                /* [1230] 每发间隔: 上一次过弹(或触发)→本次过弹; 每过一发都刷新 → 连续开火也能每发有数 */
+                {
+                    float evt_abs = lat_t0 + lat_pend_t0;
+                    dbg_lat_gap_ms = evt_abs - lat_prev_evt_abs;
+                    lat_prev_evt_abs = evt_abs;
+                }
+                lat_last_evt_t = lat_pend_t0; /* [1230] 观察窗从最近一次过弹续 1.5s */
+                if (dbg_lat_n < 255) dbg_lat_n++; /* [1230] 饱和不回绕 (连续开火会数到很多发) */
                 dbg_lat_last = lat_pend_t0;
                 lat_run_ok   = 1;
             }
@@ -413,7 +483,8 @@ void ShootLatencyDetect(void)
     lat_win_r[lat_win_i] = sr;
     lat_win_i = (uint8_t)((lat_win_i + 1) % LAT_BASE_N);
 
-    if (t_ms > LAT_WINDOW_MS)
+    /* [1230] 观察窗: 从"触发或最近一次过弹"起再等 1.5s → 连续开火时窗一直续着, 打多少发测多少发 */
+    if (t_ms - lat_last_evt_t > LAT_WINDOW_MS)
     {
         lat_armed = 0;
         dbg_lat_armed = 0;
@@ -516,7 +587,9 @@ void ShootInit()
         CANComm_Init_Config_s shoot_comm_conf = {
         .can_config = {
             .can_handle = &hcan1,
-            .tx_id = 0x314,
+            /* [1228] 0x314 → 0x103: 板间控制报文改到 0x100~0x10x (ID 小于 0x200 的电机帧)
+             * → CAN 仲裁时板间控制报文优先, 不会被 4 个 M3508 的 1kHz 反馈挤掉 (需底盘板同步改) */
+            .tx_id = 0x103,
             .rx_id = 0x313,
         },
         .recv_data_len = sizeof(Shoot_Upload_Data_s),
@@ -618,7 +691,29 @@ void ShootTask()
    
 
 
-    CANCommSend(shoot_can_comm, (uint8_t *)&shoot_cmd_recv);
+    /* [1228] 0x103 是 4 个分片(29B) @200Hz = 800 帧/s, 占 CAN1 太多 → 100Hz (隔一拍发)
+     * [1230] 但【指令一变就立刻发】(load_mode/shoot_mode/friction/bullet_speed/shoot_rate/lid_mode):
+     *   单发的 LOAD_1_BULLET 上升沿原来还要在 100Hz 的"隔一拍"里等 0~5ms → 延迟抖动;
+     *   变化即发把这层去掉 (稳态仍 100Hz, 只在变化的当拍多补一帧). */
+    {
+        static Shoot_Ctrl_Cmd_s shoot_tx_last;
+        static uint8_t shoot_tx_inited = 0;
+        static uint8_t shoot_tx_div;
+        uint8_t tx_changed = (shoot_tx_inited == 0) ||
+                             (shoot_tx_last.load_mode != shoot_cmd_recv.load_mode) ||
+                             (shoot_tx_last.shoot_mode != shoot_cmd_recv.shoot_mode) ||
+                             (shoot_tx_last.friction_mode != shoot_cmd_recv.friction_mode) ||
+                             (shoot_tx_last.bullet_speed != shoot_cmd_recv.bullet_speed) ||
+                             (shoot_tx_last.shoot_rate != shoot_cmd_recv.shoot_rate) ||
+                             (shoot_tx_last.lid_mode != shoot_cmd_recv.lid_mode);
+        if (tx_changed || ++shoot_tx_div >= 2)
+        {
+            shoot_tx_div = 0;
+            shoot_tx_last = shoot_cmd_recv;
+            shoot_tx_inited = 1;
+            CANCommSend(shoot_can_comm, (uint8_t *)&shoot_cmd_recv);
+        }
+    }
 
    
 
@@ -708,6 +803,15 @@ void ShootTask()
     /* 拨盘遥测 (VarScope 直读): 0x313 回传的拨盘角度/转速 */
     dbg_loader_angle = shoot_feedback_data.loader_angle;
     dbg_loader_speed = shoot_feedback_data.loader_speed;
+    /* [1231] 底盘拨盘状态镜像 (0x313 新增字段) */
+    dbg_dial_load_mode = shoot_feedback_data.dial_load_mode;
+    dbg_dial_zero_state = shoot_feedback_data.dial_zero_state;
+    dbg_dial_zero_cnt = shoot_feedback_data.dial_zero_cnt;
+    dbg_dial_fault_cnt = shoot_feedback_data.dial_fault_cnt;
+    dbg_dial_fault_reason = shoot_feedback_data.dial_fault_reason;
+    dbg_dial_dm_state = shoot_feedback_data.dial_dm_state;
+    dbg_dial_stall_cnt = shoot_feedback_data.dial_stall_cnt;
+    dbg_dial_speed_target_dps = (float)shoot_feedback_data.dial_speed_target_dps;
 
     // 反馈数据,目前暂时没有要设定的反馈数据,后续可能增加应用离线监测以及卡弹反馈
     PubPushMessage(shoot_pub, (void *)&shoot_feedback_data);
@@ -726,7 +830,9 @@ void ShootTask()
     {
         /* [临时] SwD(CH10) 下档 -> 反转; SwA(CH7) 下档 -> 正转; 否则停 */
         float base_ref = 0.0f;
-        if (switch_is_down(rc_switch_spin))
+        /* [1231] 自瞄档(左开关[中])里 SwD(CH10) 改作"拨盘预转 170°" → 不再驱动 2006 反转;
+         *   SwA(CH7) 的 2006 正转照旧. 其它档位 SwD 还是 2006 反转. */
+        if (switch_is_down(rc_switch_spin) && !switch_is_mid(rc_switch_left))
             base_ref = -20000.0f;
         else if (switch_is_down(rc_switch_7))
             base_ref = 20000.0f;
